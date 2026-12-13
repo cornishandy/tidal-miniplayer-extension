@@ -977,29 +977,33 @@ input:checked + .slider-round:before {
   50% { box-shadow: 0 0 0 6px rgba(0, 229, 255, 0); }
 }
 
+/* Every hint floats over the screen instead of adding a row (1.5.13; transport feedback did since 1.5.11), so showing
+   one can never make the popup taller and push the ~590 px screen into Chrome's 600 px cap. It sits just above the
+   footer (--foot-h, kept by popup.js), so the footer's controls, such as the Mini bar button a hint may point at, stay
+   in view. */
 .hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: var(--foot-h, 0px);
+  z-index: 2;
+  pointer-events: none;
   font-size: 11px;
   color: var(--text-muted, #9a9aa5);
-  padding: 4px 12px 8px;
+  padding: 6px 12px;
   background: var(--bg-secondary, #18181f);
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  box-shadow: 0 -6px 14px rgba(0, 0, 0, 0.35);
 }
 
 .hint[hidden] {
   display: none;
 }
 
-/* Transport feedback uses the existing hint as an overlay; showing it cannot resize the popup/panel. */
-.hint.transport-hint {
-  position: absolute;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 2;
-}
-
-/* A short side panel scrolls; feedback must stay visible beside the playback controls' document. */
-body.panel .hint.transport-hint {
+/* A short side panel or fallback window scrolls; keep the hint floating above the footer so Mini bar stays clickable. */
+body.panel .hint {
   position: fixed;
+  bottom: var(--foot-h, 40px);
 }
 
 /* ---------- Keyboard focus: a visible ring on every control. Mouse clicks show none (:focus-visible). ---------- */

@@ -20,6 +20,7 @@ const SAVED = {
 
 function load({ origin = ORIGIN, top = true, getThrows = false, getRejects = false } = {}) {
   let now = 1000;
+  let transient = []; // 1.5.13: the next reads fail like a passing storage error ('reject' or 'throw'), the extension still there
   const timers = [];
   const posted = [];
   const listeners = {};
@@ -37,6 +38,9 @@ function load({ origin = ORIGIN, top = true, getThrows = false, getRejects = fal
       local: {
         get(keys) {
           reads.push(keys);
+          const blip = transient.shift();
+          if (blip === 'throw') throw new Error('IO error: storage busy');
+          if (blip === 'reject') return Promise.reject(new Error('IO error: storage busy'));
           if (getThrows) throw new Error('Extension context invalidated.');
           if (getRejects) return Promise.reject(new Error('Extension context invalidated.'));
           return Promise.resolve(Object.fromEntries(keys.filter((k) => k in SAVED).map((k) => [k, structuredClone(SAVED[k])])));
@@ -60,6 +64,7 @@ function load({ origin = ORIGIN, top = true, getThrows = false, getRejects = fal
   const settle = () => new Promise((r) => setImmediate(r));
   return {
     posted, reads, writes, chrome, timers,
+    failNext(...modes) { transient.push(...modes); },
     ask(extra = {}) {
       for (const fn of listeners.message || []) fn({ source: window, origin: ORIGIN, data: { source: 'movie-sound', type: 'request-chrome-eq', version: 1, ...extra } });
     },
@@ -173,4 +178,33 @@ test('after an extension reload it says the link is lost once and goes quiet', a
   await page.advance(3000);
   await page.advance(3000);
   assert.equal(page.posted.filter((p) => p.data.type === 'chrome-eq-link-lost').length, 1, 'the watch notices a silent orphan');
+});
+
+test('a storage read that fails while the extension is still loaded does not end the link; it recovers (1.5.13)', async () => {
+  const lostPosts = (page) => page.posted.filter((p) => p.data.type === 'chrome-eq-link-lost').length;
+  for (const mode of ['reject', 'throw']) {
+    const page = load();
+    page.failNext(mode);
+    page.ask();
+    await page.advance(0);
+    assert.equal(settingsPosts(page).length, 0, `${mode}: nothing to post yet`);
+    assert.equal(lostPosts(page), 0, `${mode}: a passing error is not a lost link`);
+    await page.advance(500); // the link tries again by itself
+    assert.equal(settingsPosts(page).length, 1, `${mode}: the retry posts the settings`);
+    // Later failures are passing too: the next change still gets through.
+    page.failNext(mode, mode);
+    page.change({ currentParams: { newValue: { bass: 1 } } });
+    await page.advance(200);
+    page.change({ currentParams: { newValue: { bass: 2 } } });
+    await page.advance(200);
+    await page.advance(500); // first retry: fails again
+    await page.advance(2000); // second retry: through
+    assert.equal(settingsPosts(page).length, 2, `${mode}: changes followed again`);
+    assert.equal(lostPosts(page), 0);
+    assert.equal(page.writes.length, 0, 'never writes storage');
+    // A real reload still ends it, once.
+    delete page.chrome.runtime.id;
+    await page.advance(3000);
+    assert.equal(lostPosts(page), 1);
+  }
 });

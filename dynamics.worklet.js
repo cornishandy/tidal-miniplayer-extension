@@ -3,6 +3,7 @@
 //   band-leveler       a leveler that acts only below 150 Hz: the "Bass only" mode of the AUTO stage
 //   loudness-match     trims the gain so the processed music is as loud as the untouched tab: the MATCH stage
 //   lookahead-limiter  a peak limiter that sees 5 ms ahead and never lets a sample over its ceiling: the "Look-ahead" mode
+//                      (with processorOptions.truePeak it also keeps the peaks between samples under it, 1.5.13)
 //
 // None of them is in the signal path unless its mode is selected (offscreen.js routes around them with gains), so the
 // default chain is the 1.4.0 chain unchanged. Each posts its working figure to the main thread every ~40 ms for the meters.
@@ -46,6 +47,9 @@ const dbOf = (ms) => 10 * Math.log10(ms + 1e-20);
 // Linkwitz-Riley 4th-order crossover at 150 Hz (two Butterworth sections per band); the two bands sum back flat.
 // The low band drives a soft-knee gain computer (threshold -20 dBFS RMS, knee 20 dB, ratio 3.5:1, attack 10 ms,
 // release 200 ms, detector 30 ms) and only the low band is turned down. No makeup gain: it never adds loudness.
+// The detector measures the stereo energy of the low band, (L^2 + R^2) / 2 (1.5.13). Until 1.5.12 it squared the mono sum
+// (L + R) / 2, so bass in opposite polarity on the two sides cancelled in the detector and was never levelled, and wide
+// bass read up to 3 dB low. Bass that is the same on both sides (most of it) reads exactly as before.
 const XOVER_HZ = 150;
 class BandLeveler extends AudioWorkletProcessor {
   constructor() {
@@ -74,8 +78,7 @@ class BandLeveler extends AudioWorkletProcessor {
       const lowR = this.lp[1][1].run(this.lp[1][0].run(R[n]));
       const highL = this.hp[0][1].run(this.hp[0][0].run(L[n]));
       const highR = this.hp[1][1].run(this.hp[1][0].run(R[n]));
-      const m = 0.5 * (lowL + lowR);
-      this.ms += (m * m - this.ms) * this.aDet;
+      this.ms += (0.5 * (lowL * lowL + lowR * lowR) - this.ms) * this.aDet;
       const over = dbOf(this.ms) - this.T;
       let red = 0;
       if (2 * over > this.W) red = slope * over;
@@ -152,10 +155,48 @@ class LoudnessMatch extends AudioWorkletProcessor {
 // average over L+1 samples give the gain applied to the delayed sample. Every term of that average is a minimum over a
 // window that contains the delayed sample, so the applied gain is never above what that sample needs: no sample can
 // exceed the ceiling, and the gain reaches each peak by a straight 5 ms ramp instead of a step.
+//
+// True peak (1.5.13, processorOptions.truePeak): the waveform a DAC rebuilds can swing above the samples between them
+// (a quarter-rate sine with samples at 0.9 peaks at 1.27, +2.1 dBTP). With the option on, each target also covers the
+// peak between the two samples just before the newest one, estimated at 4x oversampling (3 in-between points, 12-tap
+// Kaiser-windowed sinc per point, as in ITU-R BS.1770's true-peak meter). That point is 6 samples old, well inside the
+// 5 ms window, so the delay stays exactly 5 ms; the sample-peak target is still taken, so no sample can go higher than
+// before. Without the option (the default) the output is sample for sample that of 1.5.1 (tests/unit/clicks.test.mjs).
 const LA_CEILING = 0.93; // -0.63 dBFS: just under the point where the clean output ceiling starts to bend
+const TP_TAPS = 12;
+const TP_KERNEL = (() => {
+  const half = TP_TAPS / 2, beta = 5;
+  const i0 = (x) => { let s = 1, t = 1; for (let k = 1; k < 30; k++) { t *= (x / 2 / k) * (x / 2 / k); s += t; } return s; };
+  const out = new Float64Array(3 * TP_TAPS);
+  for (let p = 0; p < 3; p++) {
+    const phi = (p + 1) / 4;
+    let sum = 0;
+    for (let i = 0; i < TP_TAPS; i++) {
+      const t = i - half + 1 - phi; // tap i weighs the sample t steps from the in-between point
+      const r = t / half;
+      const c = (Math.sin(Math.PI * t) / (Math.PI * t)) * i0(beta * Math.sqrt(1 - r * r)) / i0(beta);
+      out[p * TP_TAPS + i] = c; sum += c;
+    }
+    for (let i = 0; i < TP_TAPS; i++) out[p * TP_TAPS + i] /= sum; // unity gain at DC
+  }
+  return out;
+})();
+// The highest in-between point of one channel; h holds its last TP_TAPS samples twice over, from `at` oldest first.
+function interPeak(h, at) {
+  let m = 0;
+  for (let p = 0; p < 3 * TP_TAPS; p += TP_TAPS) {
+    let y = 0;
+    for (let i = 0; i < TP_TAPS; i++) y += TP_KERNEL[p + i] * h[at + i];
+    if (y < 0) y = -y;
+    if (y > m) m = y;
+  }
+  return m;
+}
 class LookaheadLimiter extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
+    this.truePeak = !!(options && options.processorOptions && options.processorOptions.truePeak);
+    this.hL = new Float64Array(2 * TP_TAPS); this.hR = new Float64Array(2 * TP_TAPS); this.hIdx = 0;
     this.L = Math.round(0.005 * sampleRate);
     const N = this.N = this.L + 1;
     this.dL = new Float32Array(N); this.dR = new Float32Array(N); this.dIdx = 0;
@@ -176,7 +217,14 @@ class LookaheadLimiter extends AudioWorkletProcessor {
     let minG = 1;
     for (let i = 0; i < oL.length; i++) {
       const xL = silent ? 0 : L[i], xR = silent ? 0 : R[i];
-      const peak = Math.max(Math.abs(xL), Math.abs(xR));
+      let peak = Math.max(Math.abs(xL), Math.abs(xR));
+      if (this.truePeak) {
+        const k = this.hIdx;
+        this.hL[k] = this.hL[k + TP_TAPS] = xL; this.hR[k] = this.hR[k + TP_TAPS] = xR;
+        this.hIdx = k + 1 === TP_TAPS ? 0 : k + 1;
+        const ip = Math.max(interPeak(this.hL, this.hIdx), interPeak(this.hR, this.hIdx));
+        if (ip > peak) peak = ip;
+      }
       const gT = peak > LA_CEILING ? LA_CEILING / peak : 1;
       // sliding minimum over the last N targets (monotonic deque)
       while (this.qTail !== this.qHead) {

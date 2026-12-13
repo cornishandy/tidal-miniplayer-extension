@@ -2,8 +2,46 @@
 //   live:  the real spectrum of the audio while the EQ is on. Grey = what the tab sends (before the
 //          chain), colour = what you hear (after the output ceiling). Still and flat when the EQ is off.
 //   bode:  the combined magnitude response of HPF + Bass + Mid + High + Master Volume from the
-//          current settings (a picture of the settings, not a measurement).
+//          current settings (a picture of the settings, not a measurement). Since 1.5.13 it is the exact response
+//          of the engine's Web Audio filters (the spec's biquad formulas at 48 kHz), and the scale grows past
+//          +/-24 dB when the settings do (Bass goes to +56), so a big boost is drawn instead of clipped flat.
 // Both use the same log frequency axis, 20 Hz .. 20 kHz.
+
+// One BiquadFilterNode as the Web Audio spec defines it (Audio EQ Cookbook; shelves with S = 1; Q in dB for the
+// high-pass). Returns the normalised coefficients [b0, b1, b2, a1, a2].
+function webAudioBiquad(type, f0, Q, gainDb, fs) {
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = 2 * Math.PI * f0 / fs, cosw = Math.cos(w0), sinw = Math.sin(w0);
+  let b0, b1, b2, a0, a1, a2;
+  if (type === 'highpass') {
+    const alpha = sinw / (2 * Math.pow(10, Q / 20));
+    b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2;
+    a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha;
+  } else if (type === 'peaking') {
+    const alpha = sinw / (2 * Q);
+    b0 = 1 + alpha * A; b1 = -2 * cosw; b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A; a1 = -2 * cosw; a2 = 1 - alpha / A;
+  } else {
+    const k = 2 * Math.sqrt(A) * (sinw / Math.SQRT2); // 2 sqrt(A) alphaS, S = 1
+    if (type === 'lowshelf') {
+      b0 = A * ((A + 1) - (A - 1) * cosw + k); b1 = 2 * A * ((A - 1) - (A + 1) * cosw); b2 = A * ((A + 1) - (A - 1) * cosw - k);
+      a0 = (A + 1) + (A - 1) * cosw + k; a1 = -2 * ((A - 1) + (A + 1) * cosw); a2 = (A + 1) + (A - 1) * cosw - k;
+    } else { // highshelf
+      b0 = A * ((A + 1) + (A - 1) * cosw + k); b1 = -2 * A * ((A - 1) + (A + 1) * cosw); b2 = A * ((A + 1) + (A - 1) * cosw - k);
+      a0 = (A + 1) - (A - 1) * cosw + k; a1 = 2 * ((A - 1) - (A + 1) * cosw); a2 = (A + 1) - (A - 1) * cosw - k;
+    }
+  }
+  return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+}
+
+// |H(f)| in dB of normalised biquad coefficients.
+function biquadDb(c, f, fs) {
+  const w = 2 * Math.PI * f / fs;
+  const c1 = Math.cos(w), s1 = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+  const nr = c[0] + c[1] * c1 + c[2] * c2, ni = -(c[1] * s1 + c[2] * s2);
+  const dr = 1 + c[3] * c1 + c[4] * c2, di = -(c[3] * s1 + c[4] * s2);
+  return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di) + 1e-30);
+}
 
 class PhysicsView {
   constructor({ liveCanvas, bodeCanvas, readoutEl, doc = document }) {
@@ -19,6 +57,7 @@ class PhysicsView {
       stageBypass: { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false }
     };
     this.isCapturing = false;
+    this.sampleRate = 48000; // the response is drawn for this rate (Chrome's usual; below 20 kHz 96 kHz differs by < 0.1 dB)
     this.frame = null;      // latest { input: dB[72], output: dB[72] } or null when nothing is processed
     this.frames = 0;        // draws of a live frame (used by the test harness)
     this.animFrameId = null;
@@ -236,23 +275,36 @@ class PhysicsView {
     ctx.fillStyle = '#555';
     ctx.fillText('0 dB', 3, zeroY - 3);
 
-    // |H(f)| in dB, ±24 dB visible
-    const pts = [];
+    // |H(f)| in dB of the stages as offscreen.js builds them: HPF (Q 0.707, which Web Audio reads in dB), low shelf
+    // 120 Hz, peaking 1 kHz Q 0.8, high shelf 5 kHz, then Master Volume. A switched-off band is 0 dB there and a
+    // switched-off HPF sits at 20 Hz; the whole-chain bypass routes around everything (flat).
+    const fs = this.sampleRate;
+    const flat = p.bypass === true;
+    const stages = flat ? [] : [
+      webAudioBiquad('highpass', off.hpf ? 20 : (p.hpf || 30), 0.707, 0, fs),
+      ...(off.bass || !p.bass ? [] : [webAudioBiquad('lowshelf', 120, 1, p.bass, fs)]),
+      ...(off.mid || !p.mid ? [] : [webAudioBiquad('peaking', 1000, 0.8, p.mid, fs)]),
+      ...(off.high || !p.high ? [] : [webAudioBiquad('highshelf', 5000, 1, p.high, fs)])
+    ];
+    const hpf = stages[0] || null;
+    const volDb = flat || off.gain ? 0 : 20 * Math.log10(Math.max(1e-3, p.gain || 1.0));
+    const curve = [];
+    let most = 0;
     for (let px = 0; px <= w; px += 2) {
       const f = 20 * Math.pow(1000, px / w);
-      let totalDb = 0;
-      if (!off.hpf) {
-        const fc = p.hpf || 30;
-        const mag = Math.pow(f / fc, 2) / Math.sqrt(1 + Math.pow(f / fc, 4));
-        totalDb += 20 * Math.log10(Math.max(0.001, mag));
-      }
-      if (!off.bass) totalDb += (p.bass || 0) / (1 + Math.pow((f - 65) / (65 / 0.9), 2));
-      if (!off.mid) totalDb += (p.mid || 0) / (1 + Math.pow((f - 1000) / (1000 / 0.8), 2));
-      if (!off.high) totalDb += (p.high || 0) / (1 + Math.pow(8000 / f, 2));
-      if (!off.gain) totalDb += 20 * Math.log10(Math.max(0.1, p.gain || 1.0));
-      const y = zeroY - (totalDb / 24) * (h / 2 - bottomPad);
-      pts.push([px, Math.max(topPad, Math.min(h - bottomPad, y))]);
+      let eqDb = volDb;
+      for (const c of stages) if (c !== hpf) eqDb += biquadDb(c, f, fs);
+      const totalDb = hpf ? eqDb + biquadDb(hpf, f, fs) : eqDb;
+      // The scale follows boosts and the EQ's own cuts; the HPF's roll-off is left to run off the bottom.
+      most = Math.max(most, totalDb, -eqDb);
+      curve.push([px, totalDb]);
     }
+    // +/-24 dB as before; beyond that the next 12 dB step that holds the whole curve.
+    const range = most > 24 ? Math.ceil(most / 12) * 12 : 24;
+    const pts = curve.map(([px, db]) => {
+      const y = zeroY - (db / range) * (h / 2 - bottomPad);
+      return [px, Math.max(topPad, Math.min(h - bottomPad, y))];
+    });
 
     ctx.beginPath();
     ctx.moveTo(pts[0][0], zeroY);
@@ -273,6 +325,17 @@ class PhysicsView {
     pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
     ctx.stroke();
     ctx.shadowBlur = 0;
+
+    if (range > 24) {
+      const label = `+${range} dB`;
+      ctx.font = '600 9px -apple-system, sans-serif';
+      const tw = typeof ctx.measureText === 'function' ? ctx.measureText(label).width : label.length * 5.5;
+      const lx = Math.max(3, w - tw - 8);
+      ctx.fillStyle = 'rgba(10, 10, 14, 0.78)';
+      if (typeof ctx.fillRect === 'function') ctx.fillRect(lx - 3, 2, tw + 6, 12);
+      ctx.fillStyle = '#c8c8d4';
+      ctx.fillText(label, lx, 11);
+    }
   }
 }
 

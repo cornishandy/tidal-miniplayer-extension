@@ -73,8 +73,8 @@ function loadOffscreen() {
   class Analyser { constructor() { this.fftSize = 0; this.smoothingTimeConstant = 0; } connect() { return this; } getFloatFrequencyData(b) { b.fill(-100); } }
   class Param { constructor(v) { this.value = v; } setValueAtTime(v) { this.value = v; } setTargetAtTime(v) { this.value = v; } cancelScheduledValues() {} }
   class AudioWorkletNode {
-    constructor(ctx, name) {
-      this.context = ctx; this.name = name;
+    constructor(ctx, name, options) {
+      this.context = ctx; this.name = name; this.options = options || null;
       this.port = { onmessage: null };
       const params = new Map();
       this.parameters = {
@@ -367,7 +367,12 @@ function loadBackground() {
   const timers = fakeTimers();
   const local = {};
   const session = {};
-  const engine = { starts: [], sets: [], stops: 0, broadcasts: [], capturing: false, movieMode: false, nextStart: null, nextSet: null, holdStart: false, holdStop: false, holdStatusAfter: 0 };
+  // owner: the capture session the engine runs for (1.5.13); a STOP naming another session leaves it alone, as offscreen.js does.
+  const engine = { starts: [], sets: [], stops: 0, stopMsgs: [], broadcasts: [], capturing: false, movieMode: false, nextStart: null, nextSet: null, holdStart: false, holdStop: false, holdStatusAfter: 0,
+    owner: null, refuseStop: false, silentStop: false, closeFails: false, closes: 0 };
+  const badge = { text: '', color: null, history: [] };
+  let onCommand = null;
+  let streamError = null;
   const startHolds = [];
   const stopHolds = [];
   const statusHolds = [];
@@ -397,7 +402,7 @@ function loadBackground() {
     remove: (keys) => { for (const k of [].concat(keys)) delete bag[k]; return Promise.resolve(); }
   });
   function ackStart(msg) {
-    engine.capturing = true;
+    engine.capturing = engine.owner === (msg.sessionId ?? null); // a start that a later Stop made stale does not capture
     engine.movieMode = !!msg.movieMode;
     return { success: true, movieMode: engine.movieMode, latencyHint: engine.movieMode ? 'interactive' : 'playback', baseLatency: engine.movieMode ? 0.005 : 0.02 };
   }
@@ -422,6 +427,7 @@ function loadBackground() {
           }
           if (msg.type === 'START_AUDIO_CAPTURE') {
             engine.starts.push(msg);
+            engine.owner = msg.sessionId ?? null;
             if (engine.holdStart) return new Promise((resolve) => { startHolds.push((res) => { const out = res === undefined ? ackStart(msg) : res; finish(out); resolve(out); }); });
             const out = engine.nextStart ? engine.nextStart(msg) : ackStart(msg);
             return Promise.resolve(finish(out));
@@ -433,7 +439,12 @@ function loadBackground() {
             return Promise.resolve(finish(out));
           }
           if (msg.type === 'STOP_AUDIO_CAPTURE') {
+            engine.stopMsgs.push(msg);
+            if (msg.sessionId != null && msg.sessionId !== engine.owner) return Promise.resolve(finish({ success: true, stopped: false, isCapturing: engine.capturing }));
+            if (engine.refuseStop) return Promise.resolve(finish({ success: false, error: 'synthetic refusal' }));
             engine.stops++;
+            engine.owner = null;
+            if (engine.silentStop) { engine.capturing = false; return Promise.resolve(finish(null)); }
             if (engine.holdStop) return new Promise((resolve) => { stopHolds.push(() => { engine.capturing = false; finish({ success: true }); resolve({ success: true }); }); });
             engine.capturing = false;
             return Promise.resolve(finish({ success: true }));
@@ -445,7 +456,9 @@ function loadBackground() {
       }
     },
     storage: { local: area(local), session: area(session) },
-    action: { onClicked: { addListener() {} }, setPopup: async () => {}, getPopup: async () => 'popup.html' },
+    action: { onClicked: { addListener() {} }, setPopup: async () => {}, getPopup: async () => 'popup.html',
+      setBadgeText: async ({ text }) => { badge.text = text; badge.history.push(text); },
+      setBadgeBackgroundColor: async ({ color }) => { badge.color = color; } },
     sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
     tabs: {
       onRemoved: { addListener() {} },
@@ -463,13 +476,17 @@ function loadBackground() {
         return Promise.resolve();
       }
     },
-    commands: { onCommand: { addListener() {} } },
+    commands: { onCommand: { addListener(fn) { onCommand = fn; } } },
     tabCapture: { getMediaStreamId: () => {
       streamSerial++;
+      if (streamError) { const e = streamError; streamError = null; return Promise.reject(new Error(e)); }
       if (holdStream) return new Promise((r) => streamHolds.push(() => r('stream-' + streamSerial)));
       return Promise.resolve('stream-' + streamSerial);
     } },
-    offscreen: { createDocument: async () => { offscreenOpen = true; } },
+    offscreen: {
+      createDocument: async () => { offscreenOpen = true; },
+      closeDocument: async () => { if (engine.closeFails) throw new Error('synthetic close failure'); engine.closes++; offscreenOpen = false; engine.capturing = false; engine.owner = null; }
+    },
     scripting: { executeScript: async () => [] },
     windows: { getLastFocused: async () => ({ id: 1 }), create: async () => ({ id: 2 }), update: async () => {}, remove: async () => {} }
   };
@@ -514,7 +531,9 @@ function loadBackground() {
     });
   }
   return {
-    sandbox, timers, engine, local, session, tabs, videoByTab, send, onMessage,
+    sandbox, timers, engine, local, session, tabs, videoByTab, send, onMessage, badge,
+    command: (name) => onCommand(name),
+    failNextStream(message) { streamError = message; },
     ops: () => ops,
     startHolds, stopHolds, streamHolds, probeHolds, statusHolds, sessionSetHolds,
     holdNextSessionSet() { sessionSetHoldsLeft++; },
@@ -789,6 +808,146 @@ test('background: Stop during a wake save cannot leave the recovered session for
   assert.equal(state.movieOverride, null);
   assert.equal(state.movieModeSource, 'auto');
   assert.equal(bg.session.movieState.captureSessionId, 0);
+});
+
+// ---------- capture lifecycle (1.5.13) ----------
+
+test('background (1.5.13): a second Start that fails while the first commits never leaves the engine on with storage off', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.holdNextSessionSet();
+  const first = bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 7 });
+  await until(() => bg.sessionSetHolds.length === 1, 'first start committing');
+  assert.equal(bg.engine.capturing, true, 'the engine is already running for the first start');
+  // A second click on the same tab: Chrome refuses a second stream while the first one is live.
+  bg.failNextStream('Cannot capture a tab with an active stream.');
+  const second = await bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 7 });
+  assert.equal(second.success, false);
+  bg.sessionSetHolds.shift()();
+  const res = await first;
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(res.success, true, res.error);
+  // Engine and storage agree: on, for tab 7, with one session.
+  assert.equal(bg.engine.capturing, true);
+  assert.equal(bg.local.isAudioCapturing, true);
+  assert.equal(bg.local.capturedTabId, 7);
+  assert.equal(bg.state().capturedTabId, 7);
+  assert.equal(snap(bg).captureSessionId, bg.engine.owner);
+  assert.equal(bg.badge.text, 'ON');
+});
+
+test('background (1.5.13): a newer Start that gets its stream supersedes the committing one, which stops only its own session', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.tabs.push({ id: 8, url: 'https://example.com/other', title: 'Other', active: false, audible: true, windowId: 1 });
+  bg.holdNextSessionSet();
+  const first = bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 7 });
+  await until(() => bg.sessionSetHolds.length === 1, 'first start committing');
+  const firstSession = bg.engine.owner;
+  const second = bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 8 });
+  await until(() => bg.ops() >= 2, 'second start queued');
+  bg.sessionSetHolds.shift()();
+  const [a, b] = [await first, await second];
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(a.success, false);
+  assert.match(a.error, /stopped during startup/);
+  assert.equal(b.success, true, b.error);
+  // The abandoned start stopped its engine by its own session; nothing stopped the newer one.
+  const scoped = bg.engine.stopMsgs.filter((m) => m.sessionId != null);
+  assert.deepEqual(scoped.map((m) => m.sessionId), [firstSession]);
+  assert.equal(bg.engine.stopMsgs.filter((m) => m.sessionId == null).length, 0);
+  assert.equal(bg.engine.starts.length, 2);
+  assert.notEqual(bg.engine.owner, firstSession);
+  assert.equal(bg.engine.capturing, true);
+  assert.equal(bg.local.isAudioCapturing, true);
+  assert.equal(bg.local.capturedTabId, 8);
+  assert.equal(bg.state().capturedTabId, 8);
+  // A late stop for the abandoned session leaves the newer capture alone.
+  await bg.sandbox.sendOffscreen({ type: 'STOP_AUDIO_CAPTURE', sessionId: firstSession });
+  assert.equal(bg.engine.capturing, true);
+});
+
+test('background (1.5.13): Stop reports success only when the engine confirms; otherwise capture stays on everywhere', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  await capture(bg, 7);
+  assert.equal(bg.badge.text, 'ON');
+  // The engine refuses (or never acknowledges) and keeps playing, and the document cannot be closed either.
+  bg.engine.refuseStop = true;
+  bg.engine.closeFails = true;
+  const refused = await bg.send({ type: 'STOP_CAPTURE' });
+  assert.equal(refused.success, false);
+  assert.equal(refused.isCapturing, true);
+  assert.match(refused.error, /did not confirm/);
+  assert.equal(bg.engine.capturing, true);
+  assert.equal(bg.local.isAudioCapturing, true, 'storage must not say off while the engine plays');
+  assert.equal(bg.local.capturedTabId, 7);
+  assert.equal(bg.state().capturedTabId, 7);
+  assert.equal(bg.badge.text, 'ON');
+  // Still refused, but closing the offscreen document ends the capture: that is a confirmed stop.
+  bg.engine.closeFails = false;
+  const closed = await bg.send({ type: 'STOP_CAPTURE' });
+  assert.equal(closed.success, true);
+  assert.equal(bg.engine.closes, 1);
+  assert.equal(bg.engine.capturing, false);
+  assert.equal(bg.local.isAudioCapturing, false);
+  assert.equal(bg.badge.text, '');
+  // No acknowledgement at all, but the engine's own status shows it stopped: also confirmed.
+  bg.engine.refuseStop = false;
+  await capture(bg, 7);
+  bg.engine.silentStop = true;
+  const silent = await bg.send({ type: 'STOP_CAPTURE' });
+  assert.equal(silent.success, true);
+  assert.equal(bg.engine.capturing, false);
+  assert.equal(bg.local.isAudioCapturing, false);
+  assert.equal(bg.engine.closes, 1, 'no close needed when the status confirms');
+});
+
+test('background (1.5.13): toolbar badge shows ON while capturing, clears on stop, and flashes ! when Alt+E fails', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  assert.equal(bg.badge.text, '');
+  bg.failNextStream('Extension has not been invoked for the current page.');
+  await bg.command('toggle-eq');
+  assert.equal(bg.badge.text, '!');
+  assert.equal(bg.state().capturedTabId, null);
+  bg.timers.fire(); // the alert's time runs out
+  assert.equal(bg.badge.text, '');
+  await bg.command('toggle-eq'); // now it works
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(bg.state().capturedTabId, 7);
+  assert.equal(bg.badge.text, 'ON');
+  await bg.command('toggle-eq');
+  assert.equal(bg.state().capturedTabId, null);
+  assert.equal(bg.badge.text, '');
+});
+
+test('offscreen (1.5.13): a stop naming an old session leaves a newer capture running; Look-ahead asks for true peak', async () => {
+  const eng = loadOffscreen();
+  const a = await eng.call('START_AUDIO_CAPTURE', { target: 'offscreen', streamId: 's1', params: {}, movieMode: false, sessionId: 101 });
+  await drain();
+  assert.equal(a.responded.success, true);
+  const b = await eng.call('START_AUDIO_CAPTURE', { target: 'offscreen', streamId: 's2', params: {}, movieMode: false, sessionId: 202 });
+  await drain();
+  assert.equal(b.responded.success, true);
+  const stale = await eng.call('STOP_AUDIO_CAPTURE', { target: 'offscreen', sessionId: 101 });
+  assert.equal(stale.responded.stopped, false);
+  assert.equal(eng.state().isCapturing, true);
+  const status = await eng.call('GET_AUDIO_STATUS', { target: 'offscreen' });
+  assert.equal(status.responded.sessionId, 202);
+  const own = await eng.call('STOP_AUDIO_CAPTURE', { target: 'offscreen', sessionId: 202 });
+  assert.equal(own.responded.stopped, true);
+  assert.equal(own.responded.isCapturing, false);
+  assert.equal(eng.state().isCapturing, false);
+  // The user's Stop names no session and stops whatever runs.
+  await eng.call('START_AUDIO_CAPTURE', { target: 'offscreen', streamId: 's3', params: {}, movieMode: false, sessionId: 303 });
+  await drain();
+  const user = await eng.call('STOP_AUDIO_CAPTURE', { target: 'offscreen' });
+  assert.equal(user.responded.stopped, true);
+  assert.equal(eng.state().isCapturing, false);
+  const la = eng.worklets.filter((w) => w.name === 'lookahead-limiter');
+  assert.ok(la.length >= 1 && la.every((w) => w.options?.processorOptions?.truePeak === true));
+  assert.ok(eng.worklets.filter((w) => w.name === 'band-leveler').every((w) => !w.options?.processorOptions));
 });
 
 // ---------- content.js ----------

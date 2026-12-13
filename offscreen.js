@@ -8,6 +8,9 @@ let isCapturing = false;
 // Movie mode (1.5.5, L-01; 1.5.6, L-02): 'interactive' shortens the device buffer for video and locks Pitch off. Audio-only stays on 'playback'.
 let currentMovieMode = false;
 let captureGen = 0; // bumped synchronously at the public entry of start, stop and each real rebuild, before the engine queue, so a queued start cannot run after Stop
+// The service worker's capture session that owns the engine (1.5.13). A stop that names a session stops only that one, so a
+// start the worker abandons can never take down a newer capture; a stop without a session (the user's Stop) stops anything.
+let ownerSession = null;
 let engineQueue = Promise.resolve();
 
 function enqueueEngine(fn) {
@@ -69,6 +72,11 @@ let pitchHoldTimer = null;
 // Dynamics alternatives (1.5.0, decision D-01): switchable stages beside the 1.4.0 ones. The defaults route exactly
 // as 1.4.0 did; every alternative is a parallel path opened by a gain, so the default sound is unchanged (W-DYN-BASELINE).
 const DYN_WORKLET = 'dynamics.worklet.js';
+// LIM "Look-ahead" also keeps the peaks between samples (true peak, 4x oversampled) under its 0.93 ceiling (1.5.13): a
+// signal whose samples sit just under the ceiling can otherwise reconstruct up to +2 dB over it in the DAC. Only ever
+// lower gain than 1.5.12's look-ahead, never higher. false = the 1.5.12 Look-ahead exactly. The default chain (Fast) is
+// not affected.
+const LOOKAHEAD_TRUE_PEAK = true;
 const DEFAULT_DYNAMICS = { leveler: 'full', match: false, limiter: 'fast', ceiling: 'clean' };
 let currentDynamics = { ...DEFAULT_DYNAMICS };
 let dynError = null;                                       // set if the worklet module could not be loaded
@@ -185,7 +193,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Popup talks to the service worker. An untargeted start must not be answered here,
       // or this document wins the race and the worker never commits Movie mode.
       if (message.target !== 'offscreen') return false;
-      startCapture(message.streamId, message.params, message.dynamics, message.movieMode)
+      startCapture(message.streamId, message.params, message.dynamics, message.movieMode, message.sessionId)
         .then(res => sendResponse(res))
         .catch(err => sendResponse(latencyFields({ success: false, error: err.message })));
       return true;
@@ -202,8 +210,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Same race as start: the popup's STOP_CAPTURE has no target, and the worker is the
       // one that returns movieMode / movieOverride. The worker then sends a targeted stop.
       if (message.target !== 'offscreen') return false;
+      if (message.sessionId != null && message.sessionId !== ownerSession) {
+        sendResponse({ success: true, stopped: false, isCapturing }); // another session owns the engine now: leave it
+        return true;
+      }
       stopCapture();
-      sendResponse({ success: true });
+      sendResponse({ success: true, stopped: true, isCapturing: false });
       return true;
 
     case 'UPDATE_AUDIO_PARAMS':
@@ -218,7 +230,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'GET_AUDIO_STATUS':
-      sendResponse(latencyFields({ isCapturing, currentParams, pitchAvailable: !!pitchNode, pitchError, dynamics: currentDynamics, dynAvailable: !dynError, dynError }));
+      sendResponse(latencyFields({ isCapturing, sessionId: ownerSession, currentParams, pitchAvailable: !!pitchNode, pitchError, dynamics: currentDynamics, dynAvailable: !dynError, dynError }));
       return true;
 
     case 'GET_AUDIO_FRAME':
@@ -272,10 +284,11 @@ function dynamicsFrame() {
   return { modes: dyn, available: !dynError, error: dynError, leveler: r1(leveler), match: r1(match), limiter: r1(limiter), ceiling: r1(ceiling), peakIn: Math.round(peak * 1000) / 1000 };
 }
 
-function startCapture(streamId, initialParams = {}, initialDynamics = null, movieMode) {
+function startCapture(streamId, initialParams = {}, initialDynamics = null, movieMode, sessionId = null) {
   // Take the generation before queueing. Stop during the wait then makes this attempt stale,
   // instead of the body minting a fresh generation and starting capture after Stop.
   if (isCapturing) cleanupCaptureState();
+  ownerSession = sessionId ?? null; // the newest start owns the engine from here on
   const myGen = ++captureGen;
   return enqueueEngine(() => startCaptureBody(streamId, initialParams, initialDynamics, movieMode, myGen));
 }
@@ -397,9 +410,9 @@ async function buildAudioGraph(stream, movieMode, gen) {
     }
     if (stale()) { abortCtx(); return { stale: true }; }
 
-    const makeDyn = (name, numberOfInputs) => {
+    const makeDyn = (name, numberOfInputs, processorOptions = null) => {
       try {
-        const node = new AudioWorkletNode(ctx, name, { numberOfInputs, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit' });
+        const node = new AudioWorkletNode(ctx, name, { numberOfInputs, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', ...(processorOptions ? { processorOptions } : {}) });
         node.port.onmessage = (e) => {
           if (audioCtx !== ctx) return;
           if (name === 'band-leveler' && bandLevelerNode !== node) return;
@@ -480,7 +493,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
     const limiterFastGain = ctx.createGain();
     const lookaheadGain = ctx.createGain();
     const limiterOut = ctx.createGain();
-    const builtLookahead = dynReady ? makeDyn('lookahead-limiter', 1) : null;
+    const builtLookahead = dynReady ? makeDyn('lookahead-limiter', 1, { truePeak: LOOKAHEAD_TRUE_PEAK }) : null;
 
     const outputCeiling = ctx.createWaveShaper();
     outputCeiling.curve = makeCeilingCurve();
@@ -769,6 +782,7 @@ function cleanupCaptureState() {
 
 function stopCapture() {
   captureGen++;
+  ownerSession = null;
   cleanupCaptureState();
 }
 

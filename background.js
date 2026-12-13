@@ -32,7 +32,15 @@ let movieStateHydrated = false;
 let movieStateHydrating = null;
 let movieOpQueue = Promise.resolve();
 let movieWatchTimer = null;
-let bgCaptureGen = 0; // one token per capture request, taken before the first await
+let bgCaptureGen = 0; // the capture generation: Stop bumps it, and so does a start once it holds a stream (it then owns capture)
+let bgStartSeq = 0;   // the newest start request, numbered before its first await
+
+// A start request remembers the generation and its own number. Stop cancels it at any point. A newer request takes over
+// only once it holds a stream of its own (1.5.13): one that fails before that, such as a second click while the first
+// start is still committing (Chrome refuses a second stream for the same tab), leaves the first one running.
+function beginStartRequest() {
+  return { gen: bgCaptureGen, seq: ++bgStartSeq };
+}
 
 function enqueueMovieOp(fn) {
   const run = movieOpQueue.then(fn, fn);
@@ -123,6 +131,35 @@ function sendOffscreen(message) {
       else resolve(res == null ? null : res);
     });
   });
+}
+
+// Toolbar badge (1.5.13): "ON" while the EQ processes a tab, nothing when it is off, and a brief "!" when Alt+E could not
+// do what it was asked. Badges are cosmetic: a failure here never affects capture.
+const BADGE_ON_COLOR = '#00838f';
+const BADGE_ALERT_COLOR = '#c62828';
+let badgeCapturing = false;
+let badgeAlertTimer = null;
+function callAction(method, arg) {
+  try {
+    const fn = chrome.action && chrome.action[method];
+    if (typeof fn !== 'function') return;
+    const r = fn.call(chrome.action, arg);
+    if (r && typeof r.catch === 'function') r.catch(() => {});
+  } catch (_) { /* no badge in this context */ }
+}
+function setCaptureBadge(on) {
+  badgeCapturing = !!on;
+  if (badgeAlertTimer) return; // the alert shows out its time, then this state
+  callAction('setBadgeBackgroundColor', { color: BADGE_ON_COLOR });
+  callAction('setBadgeText', { text: badgeCapturing ? 'ON' : '' });
+  callAction('setTitle', { title: badgeCapturing ? 'Universal Mini-Player & DJ Bass Booster (Audio EQ ON)' : 'Universal Mini-Player & DJ Bass Booster' });
+}
+function flashBadgeAlert(reason = 'Could not toggle Audio EQ', ms = 2500) {
+  clearTimeout(badgeAlertTimer);
+  callAction('setBadgeBackgroundColor', { color: BADGE_ALERT_COLOR });
+  callAction('setBadgeText', { text: '!' });
+  callAction('setTitle', { title: reason });
+  badgeAlertTimer = setTimeout(() => { badgeAlertTimer = null; setCaptureBadge(badgeCapturing); }, ms);
 }
 
 // "Stay open": when on, the toolbar icon opens the screen in Chrome's side panel (docked beside the
@@ -541,6 +578,7 @@ function broadcastAudioState(isCapturing, tabId = null) {
     ...moviePayload()
   });
   if (sent && typeof sent.catch === 'function') sent.catch(() => {});
+  setCaptureBadge(isCapturing);
 
   if (tabId) {
     chrome.tabs.sendMessage(tabId, {
@@ -558,6 +596,7 @@ async function getActualCaptureStatus() {
       capturedTabId = null;
       await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
     }
+    setCaptureBadge(false);
     return { isCapturing: false, tabId: null };
   }
 
@@ -581,6 +620,7 @@ async function getActualCaptureStatus() {
           capturedTabId = null;
           chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
         }
+        setCaptureBadge(isCapturing);
         resolve({ isCapturing, tabId: capturedTabId });
       }
     });
@@ -606,27 +646,39 @@ function explainCaptureError(err, tab, docked = false) {
   return msg;
 }
 
-// Stop won after this attempt had already touched session or storage. Leave neither one saying capture is on.
+// Stop, or a newer start, won after this attempt's engine had started and it had touched session or storage. Stop this
+// attempt's engine (by session: a newer capture that owns the engine by now is left alone), and leave neither session nor
+// storage saying capture is on. Without the engine stop a newer start that then failed left the engine playing with
+// storage saying off (1.5.13).
 async function abandonCaptureStartup(tabId, sessionId) {
-  if (capturedTabId === tabId) capturedTabId = null;
-  if (capturedTabId == null || movieState.captureSessionId === sessionId) {
-    movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
-    await saveMovieState();
+  const stopped = await stopEngineConfirmed(sessionId);
+  if (!stopped) {
+    return new Error('Audio engine did not confirm stop during startup cleanup');
   }
-  stopMovieWatchTimer();
-  await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
+  const stillOurs = movieState.captureSessionId === sessionId || (movieState.captureSessionId === 0 && capturedTabId === tabId);
+  if (stillOurs) {
+    if (capturedTabId === tabId) capturedTabId = null;
+    movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
+    try { await saveMovieState(); } catch (_) {}
+    stopMovieWatchTimer();
+    try { await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false }); } catch (_) {}
+    broadcastAudioState(false, tabId);
+    broadcastMovieMode();
+  }
   return new Error('Capture stopped during startup');
 }
 
-// entryGen is taken synchronously by the caller (or here, before the first await) and checked after every wait.
-async function startAudioCapture(tabId, entryGen = ++bgCaptureGen) {
-  const myBgGen = entryGen;
-  if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled before stream acquisition');
+// `entry` (beginStartRequest) is taken synchronously by the caller (or here, before the first await). Once the stream id
+// is in hand the request claims a new generation, which every later wait checks.
+async function startAudioCapture(tabId, entry = beginStartRequest()) {
+  if (entry.gen !== bgCaptureGen) throw new Error('Capture cancelled before stream acquisition');
   // CRITICAL: Call getMediaStreamId immediately so the user gesture token from the message is fresh!
   const streamId = await chrome.tabCapture.getMediaStreamId({
     targetTabId: tabId
   });
-  if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during stream acquisition');
+  if (entry.gen !== bgCaptureGen) throw new Error('Capture cancelled during stream acquisition');
+  if (entry.seq !== bgStartSeq) throw new Error('Capture cancelled: a newer request is starting');
+  const myBgGen = ++bgCaptureGen; // this request owns capture now; an older start still on its way gives way
 
   return enqueueMovieOp(async () => {
     if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled while waiting in queue');
@@ -636,8 +688,9 @@ async function startAudioCapture(tabId, entryGen = ++bgCaptureGen) {
     const stagedOverride = (movieState.captureSessionId === 0 && movieState.override !== null) ? movieState.override : null;
 
     if (capturedTabId && capturedTabId !== tabId) {
-      await stopAudioCapture({ preserveGen: true });
+      const prior = await stopAudioCapture({ preserveGen: true });
       if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during prior-capture cleanup');
+      if (prior && prior.success === false) throw new Error(prior.error);
     }
 
     const sessionId = Date.now() + Math.floor(Math.random() * 1000);
@@ -663,14 +716,16 @@ async function startAudioCapture(tabId, entryGen = ++bgCaptureGen) {
       streamId,
       params,
       dynamics,
-      movieMode: initialEffective
+      movieMode: initialEffective,
+      sessionId
     });
 
     if (myBgGen !== bgCaptureGen) {
-      if (capturedTabId === null) await sendOffscreen({ type: 'STOP_AUDIO_CAPTURE' });
-      throw new Error('Capture stopped during startup');
+      const cleaned = await stopEngineConfirmed(sessionId); // this attempt's engine only, never a newer capture
+      throw new Error(cleaned ? 'Capture stopped during startup' : 'Audio engine did not confirm stop during startup');
     }
     if (response?.lastError || response?.success !== true || typeof response?.movieMode !== 'boolean') {
+      await stopEngineConfirmed(sessionId); // an unacknowledged start must not keep playing
       throw new Error(response?.lastError || response?.error || 'Audio engine did not acknowledge startup');
     }
 
@@ -701,25 +756,53 @@ async function startAudioCapture(tabId, entryGen = ++bgCaptureGen) {
 }
 
 async function stopAudioCapture({ preserveGen = false } = {}) {
-  if (!preserveGen) bgCaptureGen++;
+  const myStopGen = preserveGen ? bgCaptureGen : ++bgCaptureGen;
   stopMovieWatchTimer();
   const oldTabId = capturedTabId;
-  capturedTabId = null;
   await ensureMovieState();
+  if (myStopGen !== bgCaptureGen) return { success: true }; // a newer capture took ownership
+  const oldSessionId = movieState.captureSessionId || 0;
+
+  if (await isOffscreenOpen()) {
+    if (myStopGen !== bgCaptureGen) return { success: true }; // never kill a newer capture
+    const confirmed = await stopEngineConfirmed(undefined, myStopGen);
+    if (!confirmed) {
+      return { success: false, error: 'The audio engine did not confirm that it stopped. Try again.' };
+    }
+  }
+
+  if (myStopGen !== bgCaptureGen) return { success: true }; // a newer capture started while stopping
+  capturedTabId = null;
   movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
-  await saveMovieState();
-  await clearPendingEq();
-  await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
+  try { await saveMovieState(); } catch (_) {}
+  try { await clearPendingEq(); } catch (_) {}
+  try { await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false }); } catch (_) {}
+  broadcastAudioState(false, oldTabId);
+  broadcastMovieMode();
+  return { success: true };
+}
 
-  const finish = () => {
-    broadcastAudioState(false, oldTabId);
-    broadcastMovieMode();
-    return { success: true };
-  };
-
-  if (!(await isOffscreenOpen())) return finish();
-  await sendOffscreen({ type: 'STOP_AUDIO_CAPTURE' });
-  return finish();
+// Stop the engine and make sure it stopped: its acknowledgement, else its own status report, else close the offscreen
+// document (which ends its streams). When sessionId/expectedGen is given, leave any newer session untouched.
+async function stopEngineConfirmed(sessionId, expectedGen) {
+  if (expectedGen != null && expectedGen !== bgCaptureGen) return true;
+  const msg = sessionId != null ? { type: 'STOP_AUDIO_CAPTURE', sessionId } : { type: 'STOP_AUDIO_CAPTURE' };
+  const res = await sendOffscreen(msg);
+  if (res && res.success === true) {
+    if (res.isCapturing !== true) return true;
+    if (sessionId != null && res.stopped === false) return true; // another session owns the engine now
+  }
+  const status = await sendOffscreen({ type: 'GET_AUDIO_STATUS' });
+  if (status && status.isCapturing === false) return true;
+  if (sessionId != null && status && status.sessionId != null && status.sessionId !== sessionId) return true;
+  if (expectedGen != null && expectedGen !== bgCaptureGen) return true;
+  if (sessionId == null || !status || status.sessionId == null || status.sessionId === sessionId) {
+    try {
+      if (chrome.offscreen && typeof chrome.offscreen.closeDocument === 'function') await chrome.offscreen.closeDocument();
+    } catch (_) { /* reported below */ }
+    return !(await isOffscreenOpen());
+  }
+  return false;
 }
 
 function probeTabVideoState(tabId, timeoutMs = 600) {
@@ -1032,15 +1115,19 @@ chrome.commands.onCommand.addListener(async (command) => {
     } else if (command === 'toggle-eq') {
       const status = await getActualCaptureStatus();
       if (status.isCapturing) {
-        await stopAudioCapture();
+        const res = await stopAudioCapture();
+        if (res && res.success === false) flashBadgeAlert(res.error || 'Audio EQ did not stop');
       } else {
         const targetTab = await findAudioCaptureTab();
         if (targetTab?.id) {
           await startAudioCapture(targetTab.id);
+        } else {
+          flashBadgeAlert('No audio tab found to capture'); // nothing to attach to
         }
       }
     }
   } catch (err) {
+    if (command === 'toggle-eq') flashBadgeAlert(err?.message || 'Could not toggle Audio EQ');
     console.warn(`Command "${command}" failed:`, err?.message || err);
   }
 });
@@ -1053,9 +1140,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       switch (message.type) {
         case 'START_CAPTURE_FOR_TAB': {
-          const entryGen = ++bgCaptureGen; // before the first await, so Stop during tab lookup still owns this request
+          const entry = beginStartRequest(); // before the first await, so Stop during tab lookup still owns this request
           const targetTab = await findAudioCaptureTab(message.tabId || sender.tab?.id);
-          if (entryGen !== bgCaptureGen) {
+          if (entry.gen !== bgCaptureGen || entry.seq !== bgStartSeq) {
             sendResponse({ success: false, error: 'Capture cancelled before stream acquisition', ...moviePayload() });
             return;
           }
@@ -1064,7 +1151,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
           }
           try {
-            const result = await startAudioCapture(targetTab.id, entryGen); // first, while the click is fresh
+            const result = await startAudioCapture(targetTab.id, entry); // first, while the click is fresh
             sendResponse({ success: true, result, capturedTabId, tabTitle: targetTab.title || null, ...moviePayload() });
           } catch (err) {
             // The icon completes a refused switch-on only while it opens the panel (Stay open on); otherwise it
@@ -1092,7 +1179,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'STOP_CAPTURE': {
           const result = await stopAudioCapture();
-          sendResponse({ success: true, result, ...moviePayload() });
+          const stopped = result?.success !== false;
+          sendResponse({ success: stopped, result, ...(stopped ? {} : { error: result.error, isCapturing: true }), ...moviePayload() });
           break;
         }
 

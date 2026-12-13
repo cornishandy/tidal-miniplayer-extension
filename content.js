@@ -16,7 +16,7 @@
   // 1. Track info
   function getTrackInfo() {
     if (!isTidal) {
-      const media = document.querySelector('audio, video');
+      const media = pickMedia();
       return {
         title: document.title || 'Web Audio',
         artist: window.location.hostname,
@@ -55,7 +55,7 @@
     let duration = 0;
 
     // The media element gives accurate time; the footer's time labels are the fallback.
-    const media = document.querySelector('audio, video');
+    const media = pickMedia();
     if (media && !isNaN(media.duration) && media.duration > 0) {
       currentTime = media.currentTime || 0;
       duration = media.duration || 0;
@@ -195,7 +195,7 @@
     if (playBtn) {
       playBtn.click();
     } else {
-      const media = document.querySelector('audio, video');
+      const media = pickMedia();
       if (media) {
         if (media.paused) media.play();
         else media.pause();
@@ -307,7 +307,7 @@
   async function seekAudio(targetSecs, course = null) {
     if (!Number.isFinite(targetSecs)) return { status: 'exhausted', seeked: false, reason: 'seek' };
     course = course || startCourse();
-    const media = document.querySelector('audio, video');
+    const media = pickMedia();
     const reachable = media && isFinite(media.duration) && media.duration > 0;
     const duration = reachable ? media.duration : getTrackInfo().duration;
     if (duration > 0) targetSecs = Math.max(0, Math.min(duration, targetSecs));
@@ -349,25 +349,79 @@
       reason: isTidal && !reachable && helper !== 'used' ? 'helper' : 'seek' };
   }
 
+  // The page's media element that is really playing (1.5.13). A page can hold several: a muted, paused preview or ad
+  // video placed before the real player used to take the seek, and its own clock then "confirmed" a jump the music
+  // never made. Playing beats paused, audible beats muted, then one with a source and a length, then one already
+  // under way; ties keep page order.
+  function pickMedia() {
+    const all = document.querySelectorAll ? Array.from(document.querySelectorAll('audio, video')) : [];
+    if (all.length < 2) return all[0] || document.querySelector('audio, video');
+    let best = null, bestScore = -1;
+    for (const m of all) {
+      const playing = !m.paused && !m.ended;
+      const audible = !m.muted && m.volume > 0;
+      const score = (playing && audible ? 16 : audible ? 8 : playing ? 4 : 0)
+        + (isFinite(m.duration) && m.duration > 0 && (m.currentSrc || m.src) ? 2 : 0) + (m.currentTime > 0 ? 1 : 0);
+      if (score > bestScore) { best = m; bestScore = score; }
+    }
+    return best;
+  }
+
+  // Which of the footer's sliders is the timeline (1.5.13). Tidal's footer also has a volume slider; moving that one
+  // would change the loudness and leave the position where it was. A slider whose own names (or its two nearest
+  // ancestors') say volume is never used; one that says progress, seek, scrub or time is preferred; otherwise the first.
+  const VOLUME_WORDS = /volume|\bvol\b|loudness|mute/i;
+  const PROGRESS_WORDS = /progress|seek|scrub|timeline|position|elapsed|duration|\btime\b/i;
+  function sliderWords(el, levels) {
+    let words = '';
+    for (let e = el, i = 0; e && e.getAttribute && i <= levels; e = e.parentElement, i++) {
+      for (const a of ['id', 'class', 'data-test', 'aria-label', 'name', 'title']) words += ' ' + (e.getAttribute(a) || '');
+      const lby = e.getAttribute('aria-labelledby');
+      if (lby && document.getElementById) {
+        for (const id of lby.trim().split(/\s+/)) {
+          const ref = id && document.getElementById(id);
+          if (ref && ref.textContent) words += ' ' + ref.textContent;
+        }
+      }
+    }
+    return words;
+  }
+  function pickTimeline(list, requireProgress = false) {
+    let first = null;
+    for (const el of list) {
+      if (VOLUME_WORDS.test(sliderWords(el, 2))) continue;
+      if (PROGRESS_WORDS.test(sliderWords(el, 1))) return el;
+      if (!first) first = el;
+    }
+    return requireProgress ? null : first;
+  }
+
   function seekWithBar(targetSecs) {
     const footer = getFooterPlayerElement();
     const duration = (currentTrackInfo || getTrackInfo()).duration;
     if (!footer || !(duration > 0)) return false;
     const frac = Math.max(0, Math.min(1, targetSecs / duration));
 
-    // A native range input (set the value the way a user would, so React-style handlers fire)
-    const range = footer.querySelector('input[type="range"]');
-    if (range) {
+    const ranges = footer.querySelectorAll('input[type="range"]');
+    const customs = footer.querySelectorAll('[data-test*="progress" i], [role="slider"], [class*="progress" i], [class*="seek" i]');
+    const applyRange = (range) => {
       const min = parseFloat(range.min || '0'), max = parseFloat(range.max || '100');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
       setter.call(range, String(min + frac * (max - min)));
       range.dispatchEvent(new Event('input', { bubbles: true }));
       range.dispatchEvent(new Event('change', { bubbles: true }));
       return 'range';
-    }
+    };
+
+    // Prefer an explicitly progress-labelled native range, then an explicitly labelled custom bar, then unlabelled range.
+    const namedRange = pickTimeline(ranges, true);
+    if (namedRange) return applyRange(namedRange);
+    const namedBar = pickTimeline(customs, true);
+    const fallbackRange = !namedBar ? pickTimeline(ranges, false) : null;
+    if (fallbackRange) return applyRange(fallbackRange);
 
     // A custom slider: click it at the right spot
-    const bar = footer.querySelector('[data-test*="progress" i], [role="slider"], [class*="progress" i], [class*="seek" i]');
+    const bar = namedBar || pickTimeline(customs, false);
     if (bar) {
       const r = bar.getBoundingClientRect();
       if (r.width > 0) {

@@ -6,6 +6,7 @@ let presets = {};
 let factoryPresetNames = [];
 let isCapturingActive = false;
 let currentTrackInfo = null;
+let mediaTabMissing = false; // the worker found no media tab at all (1.5.13): the header says so instead of "Connecting…"
 let activePresetBaseline = null;
 let stayOpen = false;
 let currentMovieMode = false;
@@ -299,13 +300,16 @@ function updateMeters(dyn) {
     }
     const raw = Number(dyn[key === 'comp' ? 'leveler' : key]) || 0;
     const size = Math.abs(raw);
-    m.shown = Math.max(size, m.shown - METER_FALL_PER_FRAME);
+    // The figure shows the same held, slowly falling value as the bar (1.5.13); it used to show the instant reading,
+    // so after a short limiter hit the bar still stood at 6 dB while the figure already said 0.0 dB.
+    if (size >= m.shown - METER_FALL_PER_FRAME) { m.shown = size; m.sign = raw < 0 ? -1 : 1; }
+    else m.shown -= METER_FALL_PER_FRAME;
     const pct = Math.max(0, Math.min(100, (m.shown / METER_MAX_DB) * 100));
     m.bar.firstElementChild.style.width = `${pct.toFixed(1)}%`;
     m.bar.classList.toggle('warn', m.shown >= 3 && m.shown < 8);
     m.bar.classList.toggle('heavy', m.shown >= 8);
     m.bar.setAttribute('aria-valuenow', Math.min(METER_MAX_DB, m.shown).toFixed(1));
-    const signed = key === 'match' ? raw : -size;
+    const signed = key === 'match' ? (m.sign || 1) * m.shown : -m.shown;
     m.val.textContent = `${signed > 0.05 ? '+' : signed < -0.05 ? '−' : ''}${Math.abs(signed).toFixed(1)} dB`;
     m.bar.setAttribute('aria-valuetext', m.val.textContent);
     m.val.classList.remove('idle');
@@ -361,6 +365,16 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => { physics.resize(); physics.updateState(); }, 60);
 });
+
+// Hints float just above the footer (popup.css .hint, 1.5.13), so showing one never makes the screen taller; keep that
+// offset in step with the footer's height.
+const footEl = document.querySelector('.foot');
+function syncHintDock() {
+  const style = document.body && document.body.style;
+  if (footEl && style && typeof style.setProperty === 'function') style.setProperty('--foot-h', `${footEl.offsetHeight}px`);
+}
+syncHintDock();
+if (footEl && typeof ResizeObserver === 'function') new ResizeObserver(syncHintDock).observe(footEl);
 
 function showHint(text, ms = 4000) {
   if (!hintEl) return;
@@ -479,8 +493,14 @@ function refreshTrackInfo() {
   chrome.runtime.sendMessage({ type: 'FORWARD_PLAYER_COMMAND', command: { type: 'GET_TRACK_INFO' } }, (res) => {
     if (chrome.runtime.lastError) return;
     if (res && res.title) {
+      mediaTabMissing = false;
       currentTrackInfo = res;
       updatePlayerUI(res);
+    } else if (res && res.success === false && res.error === 'No media tab found') {
+      showNoMediaTab();
+    } else if (res && res.success === false && /^Connecting/i.test(playerTitle.textContent || '')) {
+      playerTitle.textContent = 'Tab unreachable';
+      playerArtist.textContent = 'Reload the media tab';
     }
   });
   chrome.runtime.sendMessage({ type: 'GET_STATE' }, (res) => {
@@ -493,11 +513,28 @@ function refreshTrackInfo() {
   });
 }
 
+// No media tab is open (1.5.13): say so in the header, which otherwise kept "Connecting…" for as long as the screen was
+// open. The next poll that finds a tab shows it as usual.
+function showNoMediaTab() {
+  if (mediaTabMissing) return;
+  mediaTabMissing = true;
+  currentTrackInfo = null;
+  playerTitle.textContent = 'No media tab found';
+  playerArtist.textContent = 'Open a music or video tab';
+  playerMeta.textContent = '';
+  playerProgressFill.style.width = '0%';
+  lastArtwork = '';
+  setArtwork('');
+  playIcon.setAttribute('href', '#s-play');
+}
+
+// m:ss, and h:mm:ss from an hour up (films, long sets).
 function formatTime(secs) {
-  if (isNaN(secs) || secs === Infinity) return '0:00';
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  return `${m}:${s < 10 ? '0' : ''}${s}`;
+  if (!Number.isFinite(secs) || secs < 0) return '0:00';
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  const two = (n) => (n < 10 ? '0' : '') + n;
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
 }
 
 let lastArtwork = null;
@@ -645,13 +682,16 @@ function handleNext() {
 function handleJump(deltaSecs) {
   if (heldForTrack()) return;
   leavingTrack = null;
+  // A jump still on its way is where the next one starts (1.5.13): two quick +30 s taps move 60 s. The second tap used
+  // to start from the old position again, so it landed where the first one did and was lost.
+  const onItsWay = pendingTransport && pendingTransport.command.type === 'SEEK_AUDIO' ? pendingTransport.command.time : null;
   cancelTransportFeedback();
   if (!currentTrackInfo || !currentTrackInfo.duration) {
-    showTransportHint(currentTrackInfo ? jumpHints.helper : jumpHints.unreachable);
+    showTransportHint(currentTrackInfo ? jumpHints.helper : mediaTabMissing ? jumpHints.missing : jumpHints.unreachable);
     return;
   }
   const dur = currentTrackInfo.duration;
-  const cur = currentTrackInfo.currentTime || 0;
+  const cur = onItsWay !== null ? onItsWay : (currentTrackInfo.currentTime || 0);
   if (deltaSecs < 0 && cur <= 0) {
     showTransportHint(jumpHints.start);
     return;
@@ -834,6 +874,12 @@ function handleToggleEqPower() {
     });
   } else {
     chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' }, (res) => {
+      if (res && res.success === false && res.isCapturing === true) {
+        // The engine did not confirm the stop and is still playing (1.5.13): show it on, and say so.
+        updateEqPowerUI(true);
+        showHint(res.error || 'The audio engine did not confirm that it stopped. Try again.');
+        return;
+      }
       updateEqPowerUI(false);
       if (res && 'movieMode' in res) updateMovieModeUI(res);
       else updateMovieModeUI({ movieMode: false, movieOverride: null });

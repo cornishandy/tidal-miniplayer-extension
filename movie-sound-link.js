@@ -13,6 +13,7 @@
 
   const KEYS = ['presets', 'currentPreset', 'currentParams', 'dynamics'];
   const MIN_GAP_MS = 100; // at most ten posts a second while a slider is dragged; the last value always follows
+  const RETRY_MS = [500, 2000, 5000]; // after a storage read that failed while the extension is still there (1.5.13)
   let asked = false; // nothing is posted until the page asks
   let gone = false; // the extension was reloaded, updated or removed: this copy can't read storage any more
   let reading = false;
@@ -20,6 +21,7 @@
   let timer = null;
   let lastPost = 0;
   let watch = null;
+  let failures = 0;
 
   const post = (message) => window.postMessage({ source: 'tidal-eq-link', version: 1, ...message }, ORIGIN);
 
@@ -31,6 +33,29 @@
     post({ type: 'chrome-eq-link-lost' });
   }
 
+  // Is this copy cut off from the extension for good (reloaded, updated or removed)? Then chrome.runtime.id is gone, and
+  // Chrome's own calls fail with "Extension context invalidated".
+  function contextGone(err) {
+    try {
+      if (!chrome.runtime || !chrome.runtime.id) return true;
+    } catch (_) {
+      return true;
+    }
+    return /context invalidated/i.test(String((err && err.message) || err || ''));
+  }
+
+  // A read that failed: for good when the extension is gone; otherwise the link stays and tries again a few times, and
+  // any later request or change reads afresh as well (1.5.13; a single failed read used to end the link for good).
+  function failed(err) {
+    reading = false;
+    if (contextGone(err)) { lost(); return; }
+    if (again) { schedule(); return; }
+    if (failures < RETRY_MS.length && !timer) {
+      timer = setTimeout(() => { timer = null; read(); }, RETRY_MS[failures]);
+    }
+    failures++;
+  }
+
   function read() {
     if (gone) return;
     if (reading) { again = true; return; }
@@ -40,12 +65,12 @@
     try {
       pending = chrome.storage.local.get(KEYS);
     } catch (err) {
-      reading = false;
-      lost();
+      failed(err);
       return;
     }
     pending.then((saved) => {
       reading = false;
+      failures = 0;
       if (gone) return;
       lastPost = Date.now();
       post({
@@ -56,10 +81,7 @@
         dynamics: saved.dynamics ?? null
       });
       if (again) schedule();
-    }, () => {
-      reading = false;
-      lost();
-    });
+    }, failed);
   }
 
   // A trailing throttle, not a debounce: a long drag still sends updates, and the final value is never dropped.

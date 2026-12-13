@@ -82,9 +82,9 @@
 
         <!-- Physics: the live spectrum of the processed audio (grey = in, colour = out) and the settings' response curve -->
         <div class="physics">
-          <div class="phys-hdr"><span>PHYSICS</span><em id="physics-readout" title="Top: live spectrum of the audio while the EQ is on (grey = what the tab sends, colour = what you hear). Bottom: an approximate drawing of the response your settings make (±24 dB; very large settings run off the top)."></em></div>
+          <div class="phys-hdr"><span>PHYSICS</span><em id="physics-readout" title="Top: live spectrum of the audio while the EQ is on (grey = what the tab sends, colour = what you hear). Bottom: exact frequency response of your current settings (auto-scaled above ±24 dB)."></em></div>
           <canvas id="live-canvas" class="phys-canvas live" role="img" aria-label="Live spectrum of the audio: grey is what the tab sends, colour is what you hear"></canvas>
-          <canvas id="bode-canvas" class="phys-canvas bode" role="img" aria-label="Approximate frequency response of the current settings; very large settings run off the scale"></canvas>
+          <canvas id="bode-canvas" class="phys-canvas bode" role="img" aria-label="Exact frequency response of the current settings, auto-scaled above ±24 dB"></canvas>
         </div>
 
         <!-- The stages, top to bottom in the order the audio passes through them (your request of 2026-10-04).

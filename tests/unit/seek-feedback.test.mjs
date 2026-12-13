@@ -446,3 +446,173 @@ test('Fable 1.5.12 #5: confirmed same-title Next releases the hold immediately',
   p.reply(confirmed);
   assert.equal(p.run('currentTrackInfo.currentTime'), 35);
 });
+
+// ---------- 1.5.13 ----------
+
+test('seek (1.5.13): a paused, muted decoy video before the playing audio never takes or confirms the jump', async () => {
+  for (const realPlaying of [true, false]) {
+    const p = transport({ media: true, tidal: false });
+    p.state.isPlaying = realPlaying;
+    let base = 5, at = 0, realSets = 0, decoySets = 0, decoyTime = 3;
+    const real = { paused: !realPlaying, ended: false, muted: false, volume: 1, duration: 60, currentSrc: 'blob:music',
+      get currentTime() { return base + (realPlaying ? (p.time.now() - at) / 1000 : 0); },
+      set currentTime(v) { realSets++; base = v; at = p.time.now(); } };
+    const decoy = { paused: true, ended: false, muted: true, volume: 1, duration: 30, currentSrc: 'blob:preview',
+      get currentTime() { return decoyTime; }, set currentTime(v) { decoySets++; decoyTime = v; } };
+    p.ctx.document.querySelector = () => decoy; // first in the page: what 1.5.12 used
+    p.ctx.document.querySelectorAll = () => [decoy, real];
+    p.ctx.getTrackInfo = () => ({ ...p.state, currentTime: real.currentTime });
+    const result = p.run('seekAudio(35)');
+    await p.time.advance(1500);
+    assert.equal((await result).status, 'confirmed', `playing=${realPlaying}`);
+    assert.equal(realSets, 1);
+    assert.equal(decoySets, 0, 'the decoy was moved');
+    assert.ok(real.currentTime >= 35 && real.currentTime < 37);
+  }
+});
+
+function timelineBar() {
+  const node = (attrs, parent = null) => ({
+    attrs, parentElement: parent, events: [], _v: '0', min: attrs.min, max: attrs.max,
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    dispatchEvent(e) { this.events.push(e.type); },
+    contains(x) { return x === this; },
+    getBoundingClientRect: () => ({ left: 100, top: 10, width: 200, height: 6 })
+  });
+  const footer = node({ id: 'footerPlayer' });
+  const ranges = [], sliders = [];
+  footer.querySelectorAll = (sel) => (sel === 'input[type="range"]' ? ranges : sliders);
+  footer.querySelector = (sel) => footer.querySelectorAll(sel)[0] || null; // first match, as 1.5.12 took it
+  class HTMLInputElement {}
+  Object.defineProperty(HTMLInputElement.prototype, 'value', { get() { return this._v; }, set(v) { this._v = v; } });
+  class Ev { constructor(type) { this.type = type; } }
+  const ctx = vm.createContext({
+    HTMLInputElement, Event: Ev, PointerEvent: Ev, MouseEvent: Ev, isFinite,
+    document: { elementFromPoint: () => null, querySelector: () => null },
+    getFooterPlayerElement: () => footer, currentTrackInfo: { duration: 60 }, getTrackInfo: () => ({ duration: 60 })
+  });
+  vm.runInContext(between(content, '  function pickMedia', '  function setMediaVolume'), ctx);
+  return { ctx, footer, ranges, sliders, node, seek: (t) => vm.runInContext(`seekWithBar(${t})`, ctx) };
+}
+
+test('seek bar (1.5.13): the footer volume slider is never mistaken for the timeline', () => {
+  // Two range inputs, volume first.
+  let b = timelineBar();
+  const volWrap = b.node({ class: 'volume-control' }, b.footer);
+  const volume = b.node({ 'aria-label': 'Volume', min: '0', max: '1' }, volWrap);
+  const progress = b.node({ 'data-test': 'progress-bar', min: '0', max: '100' }, b.node({ class: 'player-progress' }, b.footer));
+  b.ranges.push(volume, progress);
+  assert.equal(b.seek(30), 'range');
+  assert.equal(progress._v, '50');
+  assert.equal(volume._v, '0', 'the volume moved');
+  assert.deepEqual(volume.events, []);
+  // Only a volume range input; the timeline is a custom slider.
+  b = timelineBar();
+  const onlyVolume = b.node({ name: 'vol', min: '0', max: '100' }, b.footer);
+  b.ranges.push(onlyVolume);
+  const volSlider = b.node({ role: 'slider', 'aria-label': 'Volume' }, b.footer);
+  const seekSlider = b.node({ role: 'slider', 'data-test': 'seek-slider' }, b.footer);
+  b.sliders.push(volSlider, seekSlider);
+  assert.equal(b.seek(15), 'bar');
+  assert.deepEqual(volSlider.events, []);
+  assert.deepEqual(onlyVolume.events, []);
+  assert.ok(seekSlider.events.includes('click'));
+  // Nothing says what either is: the first, as before.
+  b = timelineBar();
+  const first = b.node({ min: '0', max: '100' }, b.footer), second = b.node({ min: '0', max: '100' }, b.footer);
+  b.ranges.push(first, second);
+  assert.equal(b.seek(30), 'range');
+  assert.equal(first._v, '50');
+});
+
+test('screen (1.5.13): quick repeated jumps add up while the first is still on its way', () => {
+  const p = screen();
+  p.run('currentTrackInfo.duration = 600; handleJump(30); handleJump(30)');
+  assert.deepEqual(p.calls.map((c) => c.m.command.time), [35, 65], 'two +30 s taps move 60 s');
+  p.run('handleJump(-15)');
+  assert.equal(p.calls[2].m.command.time, 50);
+  // The newest one owns the feedback; the older replies change nothing.
+  p.reply({ ...confirmed, currentTime: 50, duration: 600 });
+  p.reply(confirmed, undefined, 0);
+  assert.equal(p.run('currentTrackInfo.currentTime'), 50);
+  // Once nothing is on its way, a jump starts from the shown position again.
+  p.run('handleJump(30)');
+  assert.equal(p.calls[3].m.command.time, 80);
+  // A refused jump is not a starting point.
+  p.reply({ status: 'exhausted', reason: 'seek' });
+  p.run('handleJump(30)');
+  assert.equal(p.calls[4].m.command.time, 80);
+  // Adding up still ends the track at its end.
+  const q = screen();
+  q.run('currentTrackInfo.duration = 64; handleJump(30); handleJump(30)');
+  assert.equal(q.calls[1].m.command.type, 'NEXT_TRACK');
+  assert.equal(q.calls[1].m.command.orEnd, true);
+});
+
+function header() {
+  const el = () => ({ textContent: '', style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } });
+  const replies = [];
+  const ctx = vm.createContext({
+    chrome: { runtime: { lastError: undefined, sendMessage: (m, cb) => replies.push({ m, cb }) } },
+    currentTrackInfo: null, mediaTabMissing: false, isCapturingActive: false, currentParams: {},
+    playerTitle: el(), playerArtist: el(), playerMeta: el(), playerProgressFill: el(), playIcon: el(),
+    setArtwork() {}, updatePlayerUI(info) { ctx.shown = info; }, updateEqPowerUI() {}, updateMovieModeUI() {}, physics: { updateState() {} }
+  });
+  vm.runInContext(between(popup, 'function refreshTrackInfo(', 'let lastArtwork'), ctx);
+  return { ctx, replies, run: (s) => vm.runInContext(s, ctx) };
+}
+
+test('screen (1.5.13): times from an hour up read h:mm:ss', () => {
+  const h = header();
+  for (const [secs, text] of [[0, '0:00'], [59.9, '0:59'], [61, '1:01'], [3599, '59:59'], [3600, '1:00:00'], [3725.4, '1:02:05'], [36000, '10:00:00'], [NaN, '0:00'], [Infinity, '0:00'], [-3, '0:00']]) {
+    assert.equal(h.run(`formatTime(${secs})`), text, String(secs));
+  }
+});
+
+test('screen (1.5.13): with no media tab the header says so instead of "Connecting…", and a jump asks to open one', () => {
+  const h = header();
+  h.run('refreshTrackInfo()');
+  h.replies[0].cb({ success: false, error: 'No media tab found' });
+  assert.equal(h.ctx.playerTitle.textContent, 'No media tab found');
+  assert.equal(h.ctx.playerArtist.textContent, 'Open a music or video tab');
+  assert.equal(h.run('mediaTabMissing'), true);
+  // A tab appears: shown as usual.
+  h.run('refreshTrackInfo()');
+  h.replies[2].cb({ title: 'Song', artist: 'Artist', currentTime: 1, duration: 200 });
+  assert.equal(h.ctx.shown.title, 'Song');
+  assert.equal(h.run('mediaTabMissing'), false);
+  // An unreachable tab is not "no tab": the header is left alone.
+  const g = header();
+  g.run('refreshTrackInfo()');
+  g.replies[0].cb({ success: false, error: 'Could not establish connection. Receiving end does not exist.' });
+  assert.equal(g.ctx.playerTitle.textContent, '');
+  // The jump buttons say the same as the header.
+  const p = screen();
+  p.run('currentTrackInfo = null; mediaTabMissing = true; handleJump(30)');
+  assert.equal(p.hint.textContent, 'No media tab found. Open one and try again');
+  assert.equal(p.calls.length, 0);
+  p.run('mediaTabMissing = false; handleJump(30)');
+  assert.equal(p.hint.textContent, "Can't reach the tab. Reload it and try again");
+});
+
+test('meters (1.5.13): the figure shows the held value the bar shows, falling with it', () => {
+  const el = () => ({ attrs: {}, textContent: '', classList: { add() {}, remove() {}, toggle() {} }, firstElementChild: { style: {} },
+    setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } });
+  const meters = { limiter: { bar: el(), val: el(), shown: 0 }, match: { bar: el(), val: el(), shown: 0 } };
+  const ctx = vm.createContext({ meters, showHint() {}, dynUnavailableTold: false });
+  vm.runInContext(between(popup, 'const METER_MAX_DB', 'function normaliseDyn('), ctx);
+  const frame = (limiter, match) => vm.runInContext(`updateMeters(${JSON.stringify({ limiter, match, available: true })})`, ctx);
+  frame(6, -3);
+  assert.equal(meters.limiter.val.textContent, '−6.0 dB');
+  assert.equal(meters.match.val.textContent, '−3.0 dB');
+  frame(0, 0); // the hit is over: bar and figure fall together
+  assert.equal(meters.limiter.val.textContent, '−4.6 dB');
+  assert.equal(meters.limiter.bar.firstElementChild.style.width, `${(4.6 / 12 * 100).toFixed(1)}%`);
+  assert.equal(meters.match.val.textContent, '−1.6 dB', 'the match keeps its sign while it falls');
+  for (let i = 0; i < 6; i++) frame(0, 0);
+  assert.equal(meters.limiter.val.textContent, '0.0 dB');
+  assert.equal(meters.limiter.bar.attrs['aria-valuetext'], meters.limiter.val.textContent);
+  frame(2, 1.5);
+  assert.equal(meters.limiter.val.textContent, '−2.0 dB');
+  assert.equal(meters.match.val.textContent, '+1.5 dB');
+});
