@@ -10,7 +10,7 @@
 //     silent.mjs proves the flag is on the running browser before anything plays (and says why --mute-audio cannot help).
 //   * Only synthetic fixtures (generated sine tones, fake Tidal DOM) are used.
 //
-// Usage: node browser/run.mjs <unpackedDir> [--label name]
+// Usage: node browser/run.mjs <unpackedDir> [--label name] [--software-rendering]
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -104,6 +104,9 @@ const TIDAL_URL = `https://tidal.com:${TLS_PORT}/fake-tidal.html`;
 // ---------- browser ----------
 const profile = mkdtempSync(join(tmpdir(), 'tme-profile-'));
 const DEBUG_PORT = 9300 + Math.floor(Math.random() * 500);
+// On a very busy Mac headless Chrome can stop delivering animation frames
+// altogether. Allow the same tests and thresholds to run on the software compositor.
+const softwareRendering = process.argv.includes('--software-rendering');
 const context = await chromium.launchPersistentContext(profile, {
   executablePath: CHROME,
   headless: true,
@@ -119,6 +122,7 @@ const context = await chromium.launchPersistentContext(profile, {
     '--no-proxy-server', // a system proxy would resolve tidal.com itself and reach the real site
     '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter',
     `--remote-debugging-port=${DEBUG_PORT}`,
+    ...(softwareRendering ? ['--disable-gpu'] : []),
     '--no-first-run',
     '--no-default-browser-check'
   ],
@@ -3037,7 +3041,7 @@ try {
 } finally {
   const info = existsSync(join(extDir, 'BUILD_INFO.json')) ? JSON.parse(readFileSync(join(extDir, 'BUILD_INFO.json'), 'utf8')) : {};
   const summary = {
-    label, ranAt: new Date().toISOString(), extensionDir: extDir, extensionId: EXT_ID,
+    label, softwareRendering, ranAt: new Date().toISOString(), extensionDir: extDir, extensionId: EXT_ID,
     browser: context.browser()?.version?.() || 'Chrome for Testing (chromium-1208)',
     build: { version: info.version, commit: info.sourceCommit, dirty: info.sourceDirty, fingerprint: info.fingerprint },
     counts: results.reduce((m, r) => ({ ...m, [r.status]: (m[r.status] || 0) + 1 }), {}),

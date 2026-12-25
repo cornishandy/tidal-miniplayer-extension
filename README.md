@@ -80,12 +80,16 @@ Only rebuild `build/review-unpacked` when you intend to refresh the build Chrome
 
 ```bash
 cd tests && npm install --ignore-scripts   # one-time: playwright-core only (no install scripts)
-npm test                                    # unit: the static checks, the 1.5.2 click proofs, and movie mode (38)
+npm test                                    # unit tests, including audio routing, worklets, transport and presets
 node ../tools/build.mjs /tmp/tme-build && node browser/run.mjs /tmp/tme-build --label local
-node browser/glitch-check.mjs /tmp/tme-build --seconds 60 --loop-seconds 90   # dropouts and gaps (diagnostic)
+node browser/film-tabs.mjs /tmp/tme-build   # embedded and segmented films, speed changes and recovery
+node browser/bass-modes.mjs /tmp/tme-build  # pass the earlier build as a second argument to compare samples
+node browser/glitch-check.mjs /tmp/tme-build --scenarios a,guard --seconds 60 --loop-seconds 90
 ```
 
 The test browser has no audio output at all (`--disable-audio-output`), so nothing is heard while tests run.
+
+If headless Chrome stops delivering animation frames on a busy machine, compare a second run of `browser/run.mjs` with `--software-rendering`. This changes the test browser’s compositor only. The live strip must meet the same update rate and show the same audio levels.
 
 The browser harness uses Playwright's *Chrome for Testing* with a **fresh temporary profile**. It blocks every hostname except its own localhost fixture server, **has no audio output** (each run proves it from the process list before anything plays), and plays only generated sine tones and a fake Tidal page. It never touches your Chrome profile or Tidal. Tab capture is authorised with `--allowlisted-extension-id`, which stands in for the toolbar click that automation can't perform. The audio graph runs at the rate of the Mac's default output device (recorded with each run); the level readings are taken at exact frequencies, so they do not depend on it. Results go to `tests/results/<label>/` (gitignored). The 1.5.7 review run is `tests/results/review-v1.5.7/results.json`: 62/62 on `build/review-unpacked` (commit `69d157bb871bae62bf0b96a58a4e63e58aaaeba6`, fingerprint `2fc9ed67bf1b8577c4d94a11694d7fd010cd28ffd86b84ff6fc800038dd2907b`, `sourceDirty: false`), silent and host-isolated, plus unit 46/46. The Movie Sound link has its own real-Chrome check, `node browser/movie-sound-link.mjs`, which uses a scratch build on a free port (4/4). Films have two more: `node browser/film-tabs.mjs <builtDir>` (embedded players, jumps at speed, an output that stops; about a minute and a half) and `node browser/av-sync-check.mjs <builtDir>` (how far the sound is behind the picture, per speed). Chrome caps a toolbar popup at 600 px tall; the harness fails if the screen grows past that.
 
