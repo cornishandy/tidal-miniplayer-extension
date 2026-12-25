@@ -95,8 +95,12 @@ const EqCuts = (() => {
     if (p.bypass) return 0;
     const off = p.stageBypass || {};
     let db = off.gain ? 0 : 20 * Math.log10(p.gain ?? 1);
-    if (!off.hpf) db += biquadDb('highpass', f, p.hpf ?? 20, 0, 0.707, rate);
-    if (!off.bass) db += biquadDb('lowshelf', f, 120, p.bass || 0, 0, rate);
+    const spec = filterSettings(p, off);
+    if (!off.hpf) {
+      for (const q of spec.steep ? STEEP_Q : [0.707]) db += biquadDb('highpass', f, spec.hpf, 0, q, rate);
+    }
+    if (spec.first) db += biquadDb('lowshelf', f, spec.shelf, spec.first, 0, rate);
+    if (spec.second) db += biquadDb('lowshelf', f, spec.shelf, spec.second, 0, rate);
     if (!off.mid) db += biquadDb('peaking', f, 1000, p.mid || 0, 0.8, rate);
     if (!off.high) db += biquadDb('highshelf', f, 5000, p.high || 0, 0, rate);
     return db;
@@ -112,7 +116,7 @@ const EqCuts = (() => {
       || frame.input?.length !== 72 || frame.output?.length !== 72) return cuts;
     const rate = Number.isFinite(frame.sampleRate) && frame.sampleRate > 0 ? frame.sampleRate : 48000;
     const meter = (key) => Number.isFinite(frame.dyn?.[key]) ? frame.dyn[key] : 0;
-    const fullBandLeveler = p.autoBalance && !p.stageBypass?.comp
+    const fullBandLeveler = !frame.dyn?.modes?.bassGuard && p.autoBalance && !p.stageBypass?.comp
       && ['full', 'slow'].includes(frame.dyn?.modes?.leveler) ? meter('leveler') : 0;
     const netFullBandReduction = meter('limiter') + fullBandLeveler - meter('match');
     for (const [band, indices] of Object.entries(points)) {
@@ -194,6 +198,8 @@ const pitchSub = pitchRow ? pitchRow.querySelector('.eq-label small') : null;
 const pitchNudges = [...document.querySelectorAll('.eq-nudge-btn[data-target="slider-pitch"]')];
 
 // DOM: dynamics modes and meters (AUTO, MATCH, LIM, CEIL)
+const modeHpf = document.getElementById('mode-hpf');
+const modeBass = document.getElementById('mode-bass');
 const modeLeveler = document.getElementById('mode-leveler');
 const modeLimiter = document.getElementById('mode-limiter');
 const modeCeiling = document.getElementById('mode-ceiling');
@@ -316,13 +322,15 @@ function updateMeters(dyn) {
   }
   if (dyn && dyn.available === false && !dynUnavailableTold) {
     dynUnavailableTold = true;
-    showHint('The alternative stages (Bass only, Loudness match, Look-ahead) could not be loaded in this Chrome; the original stages are in use.', 8000);
+    showHint('Some audio options are unavailable. The EQ uses the original stage where needed.', 8000);
   }
 }
 
 function normaliseDyn(d) {
   const x = d || {};
   return {
+    // Keep the original leveler vocabulary for older Movie Sound readers.
+    ...(x.bassGuard === true ? { bassGuard: true } : {}),
     leveler: ['full', 'slow', 'bass'].includes(x.leveler) ? x.leveler : 'full',
     match: x.match === true,
     limiter: ['fast', 'lookahead'].includes(x.limiter) ? x.limiter : 'fast',
@@ -331,7 +339,7 @@ function normaliseDyn(d) {
 }
 
 function applyDynamicsToUI() {
-  if (modeLeveler) modeLeveler.value = dynamics.leveler;
+  if (modeLeveler) modeLeveler.value = dynamics.bassGuard ? 'guard' : dynamics.leveler;
   if (modeLimiter) modeLimiter.value = dynamics.limiter;
   if (modeCeiling) modeCeiling.value = dynamics.ceiling;
   renderBandTags();
@@ -356,7 +364,15 @@ function sendDynamicsUpdate(delta) {
   checkPresetModificationState();
 }
 
-if (modeLeveler) modeLeveler.onchange = () => { dynamics.leveler = modeLeveler.value; sendDynamicsUpdate({ leveler: dynamics.leveler }); };
+if (modeHpf) modeHpf.onchange = () => sendAudioParamUpdate({ hpfSlope: Number(modeHpf.value) });
+if (modeBass) modeBass.onchange = () => sendAudioParamUpdate({ bassShape: modeBass.value });
+if (modeLeveler) modeLeveler.onchange = () => {
+  const guard = modeLeveler.value === 'guard';
+  const delta = guard ? { bassGuard: true, leveler: 'full' } : { leveler: modeLeveler.value };
+  delete dynamics.bassGuard;
+  Object.assign(dynamics, delta);
+  sendDynamicsUpdate(delta);
+};
 if (modeLimiter) modeLimiter.onchange = () => { dynamics.limiter = modeLimiter.value; sendDynamicsUpdate({ limiter: dynamics.limiter }); };
 if (modeCeiling) modeCeiling.onchange = () => { dynamics.ceiling = modeCeiling.value; sendDynamicsUpdate({ ceiling: dynamics.ceiling }); };
 window.addEventListener('unload', stopFrames);
@@ -640,7 +656,7 @@ function heldForTrack() {
 
 function confirmedPlayerCommand(command) {
   cancelTransportFeedback();
-  const attempt = { command, held: false };
+  const attempt = { command, held: false, track: currentTrackInfo };
   pendingTransport = attempt;
   attempt.progress = setTimeout(() => {
     if (pendingTransport === attempt && !attempt.held) showTransportHint(jumpHints.moving, 0);
@@ -684,7 +700,12 @@ function handleJump(deltaSecs) {
   leavingTrack = null;
   // A jump still on its way is where the next one starts (1.5.13): two quick +30 s taps move 60 s. The second tap used
   // to start from the old position again, so it landed where the first one did and was lost.
-  const onItsWay = pendingTransport && pendingTransport.command.type === 'SEEK_AUDIO' ? pendingTransport.command.time : null;
+  const previous = pendingTransport?.track;
+  const sameTrack = previous && currentTrackInfo && previous.title === currentTrackInfo.title
+    && previous.artist === currentTrackInfo.artist
+    && (!previous.trackUrl || !currentTrackInfo.trackUrl || previous.trackUrl === currentTrackInfo.trackUrl)
+    && (!previous.mediaSrc || !currentTrackInfo.mediaSrc || previous.mediaSrc === currentTrackInfo.mediaSrc);
+  const onItsWay = sameTrack && pendingTransport.command.type === 'SEEK_AUDIO' ? pendingTransport.command.time : null;
   cancelTransportFeedback();
   if (!currentTrackInfo || !currentTrackInfo.duration) {
     showTransportHint(currentTrackInfo ? jumpHints.helper : mediaTabMissing ? jumpHints.missing : jumpHints.unreachable);
@@ -1055,7 +1076,7 @@ function stripDynamics(preset) {
 function sameSwitches(a, b) {
   const x = normaliseDyn(a);
   const y = normaliseDyn(b);
-  return x.leveler === y.leveler && x.match === y.match && x.limiter === y.limiter && x.ceiling === y.ceiling;
+  return x.bassGuard === y.bassGuard && x.leveler === y.leveler && x.match === y.match && x.limiter === y.limiter && x.ceiling === y.ceiling;
 }
 
 function bumpPresetUi() { return ++presetUiGen; }
@@ -1084,6 +1105,8 @@ function checkPresetModificationState() {
   const cb = currentUI.stageBypass;
 
   const eqModified =
+    (currentUI.bassShape || 'classic') !== (b.bassShape || 'classic') ||
+    (currentUI.hpfSlope || 12) !== (b.hpfSlope || 12) ||
     Math.abs(currentUI.bass - b.bass) > 0.01 ||
     Math.abs(currentUI.hpf - b.hpf) > 0.5 ||
     Math.abs(currentUI.mid - b.mid) > 0.01 ||
@@ -1159,7 +1182,7 @@ function presetOpButtons() {
 
 function presetEditControls() {
   return [...presetOpButtons(), presetSelect, sliderBass, sliderHpf, sliderMid, sliderHigh, sliderGain, sliderPitch,
-    modeLeveler, modeLimiter, modeCeiling, ...document.querySelectorAll('.eq-nudge-btn'),
+    modeBass, modeHpf, modeLeveler, modeLimiter, modeCeiling, ...document.querySelectorAll('.eq-nudge-btn'),
     ...document.querySelectorAll('button.band-tag')];
 }
 
@@ -1439,6 +1462,8 @@ function renderBandTags() {
 }
 
 function applyParamsToUI(p) {
+  if (modeHpf) modeHpf.value = p.hpfSlope === 24 ? '24' : '12';
+  if (modeBass) modeBass.value = ['tight', 'deep'].includes(p.bassShape) ? p.bassShape : 'classic';
   if (typeof p.bass === 'number') { sliderBass.value = p.bass; valBass.textContent = fmt.bass(p.bass); }
   if (typeof p.hpf === 'number') { sliderHpf.value = p.hpf; valHpf.textContent = fmt.hpf(p.hpf); }
   if (typeof p.mid === 'number') { sliderMid.value = p.mid; valMid.textContent = fmt.mid(p.mid); }
@@ -1459,6 +1484,8 @@ const renderStageBypass = () => renderBandTags();
 
 function getParamsFromUI() {
   return {
+    ...(modeHpf?.value === '24' ? { hpfSlope: 24 } : {}),
+    ...(['tight', 'deep'].includes(modeBass?.value) ? { bassShape: modeBass.value } : {}),
     bass: parseFloat(sliderBass.value),
     hpf: parseFloat(sliderHpf.value),
     mid: parseFloat(sliderMid.value),
@@ -1480,6 +1507,7 @@ function sendAudioParamUpdate(delta) {
   const stages = patch.stageBypass;
   const soundEdit = ['bass', 'hpf', 'mid', 'high', 'gain', 'semitones']
     .some(key => typeof patch[key] === 'number' && Number.isFinite(patch[key]))
+    || ['classic', 'tight', 'deep'].includes(patch.bassShape) || [12, 24].includes(patch.hpfSlope)
     || typeof patch.autoBalance === 'boolean'
     || (stages && typeof stages === 'object' && !Array.isArray(stages)
       && ['hpf', 'bass', 'mid', 'high', 'gain', 'pitch'].some(key => typeof stages[key] === 'boolean'));

@@ -320,6 +320,8 @@ const DEFAULT_DYNAMICS = { leveler: 'full', match: false, limiter: 'fast', ceili
 function normaliseDynamics(d) {
   const x = d || {};
   return {
+    // Keep the original leveler vocabulary for older Movie Sound readers.
+    ...(x.bassGuard === true ? { bassGuard: true } : {}),
     leveler: ['full', 'slow', 'bass'].includes(x.leveler) ? x.leveler : 'full',
     match: x.match === true,
     limiter: ['fast', 'lookahead'].includes(x.limiter) ? x.limiter : 'fast',
@@ -374,6 +376,14 @@ function mergeParamEdit(stored, delta) {
       merged[key] = Math.min(max, Math.max(min, patch[key]));
       soundEdit = true;
     }
+  }
+  if (['classic', 'tight', 'deep'].includes(patch.bassShape)) {
+    merged.bassShape = patch.bassShape;
+    soundEdit = true;
+  }
+  if ([12, 24].includes(patch.hpfSlope)) {
+    merged.hpfSlope = patch.hpfSlope;
+    soundEdit = true;
   }
   if (typeof patch.autoBalance === 'boolean') {
     merged.autoBalance = patch.autoBalance;
@@ -850,8 +860,8 @@ async function lookInFrames(tabId, frames) {
       target: { tabId, frameIds: [watch.filmFrame] }, func: filmInFrame, args: [true], injectImmediately: true
     }).catch(() => []);
     const seen = reply && reply.result;
-    if (seen && seen.film) return film(seen.film);
-    if (seen && seen.loading) return { state: 'unknown', videoWidth: 0, videoHeight: 0 };
+    if (seen?.film?.started) return film(seen.film);
+    if (seen && !seen.film && seen.loading) return { state: 'unknown', videoWidth: 0, videoHeight: 0 };
     watch.filmFrame = null;
     searchFramesAgain(tabId);
   }
@@ -867,7 +877,10 @@ async function lookInFrames(tabId, frames) {
   const heard = seen.some((r) => r.result.heard);
   const hit = seen.find((r) => r.result.film && r.result.film.started) || (heard ? null : seen.find((r) => r.result.film));
   if (!hit) return null;
-  watch.filmFrame = hit.frameId;
+  // An idle trailer is only provisional. Check all frames again next time in case
+  // music starts elsewhere while the same picture is still on screen.
+  if (hit.result.film.started) watch.filmFrame = hit.frameId;
+  else searchFramesAgain(tabId);
   return film(hit.result.film);
 }
 
@@ -1353,7 +1366,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const admit = await admitWrite(message);
             if (admit.refusal) return admit.refusal;
             const state = await readPresetSnapshot();
-            const dynamics = normaliseDynamics({ ...state.dynamics, ...message.dynamics });
+            // Selecting any of the original levelers exits Guard, even from a stale surface.
+            const change = message.dynamics || {};
+            const dynamics = normaliseDynamics({ ...state.dynamics,
+              ...(['full', 'slow', 'bass'].includes(change.leveler) ? { bassGuard: false } : {}), ...change });
             await chrome.storage.local.set({ dynamics, ...admit.stamp });
             const open = await isOffscreenOpen();
             const offscreen = open ? await tellOffscreen(null, dynamics) : null;

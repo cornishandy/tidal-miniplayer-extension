@@ -35,6 +35,10 @@ const make = (out, args) => {
 const files = {
   '/film.mp4': [make('film.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=24:d=300', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=300', '-c:v', 'libx264',
     '-preset', 'ultrafast', '-g', '24', '-pix_fmt', 'yuv420p', '-c:a', 'flac', '-strict', '-2', '-movflags', '+faststart']), 'video/mp4'],
+  '/stream.mp4': [make('stream.mp4', ['-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=24:d=24', '-f', 'lavfi',
+    '-i', 'aevalsrc=0.22*sin(2*PI*60*t)+0.08*sin(2*PI*1000*t):s=48000:d=24',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-profile:v', 'baseline', '-level:v', '3.0', '-g', '24',
+    '-c:a', 'aac', '-movflags', '+empty_moov+default_base_moof+frag_keyframe']), 'video/mp4'],
   '/tone.wav': [make('tone.wav', ['-f', 'lavfi', '-i', 'sine=f=220:r=48000:d=60']), 'audio/wav']
 };
 const server = createServer((req, res) => {
@@ -242,6 +246,54 @@ try {
     const kept = await engine('currentStream === stream0 && isCapturing && currentMovieMode && dead.state === "closed"');
     const state = await send({ type: 'GET_STATE' });
     return { ok: before > 0.01 && back !== null && back < 2500 && after > 0.01 && kept === true && state.isCapturing === true, levelBefore: before, backAfterMs: back, levelAfter: after, kept };
+  });
+
+  // Streaming services often feed a blob URL through Media Source Extensions.
+  // Exercise that playback path without accessing any service or protected stream.
+  await check('stream', 'segmented video at 1.25x, 1.5x and 2x with all three options', async (openTab) => {
+    const { page, id } = await openTab(`${SITE}/player.html`);
+    await page.evaluate(async () => {
+      const ms = new MediaSource();
+      const opened = new Promise(resolve => ms.addEventListener('sourceopen', resolve, { once: true }));
+      film.src = URL.createObjectURL(ms);
+      await opened;
+      const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42c01e,mp4a.40.2"');
+      const bytes = await (await fetch('/stream.mp4')).arrayBuffer();
+      for (let i = 0; i < bytes.byteLength; i += 65536) {
+        await new Promise((resolve, reject) => {
+          sb.onupdateend = resolve;
+          sb.onerror = () => reject(Error('segment at ' + i + ': ' + (film.error?.message || 'rejected')));
+          sb.appendBuffer(bytes.slice(i, i + 65536));
+        });
+      }
+      ms.endOfStream();
+      film.playbackRate = 1.25;
+      film.loop = true;
+      await film.play();
+    });
+    await page.waitForFunction(() => film.currentTime > 0.2);
+    await start(id);
+    const detected = await until(true, 4000);
+    await panel.reload();
+    await panel.waitForFunction(() => document.querySelector('#preset-select').options.length > 0);
+    for (const [key, value] of [['bass', 'tight'], ['hpf', '24'], ['leveler', 'guard']]) {
+      await panel.selectOption('#mode-' + key, value);
+    }
+    const readings = [];
+    for (const speed of [1.25, 1.5, 2]) {
+      const t = await page.evaluate(v => { film.playbackRate = v; return film.currentTime; }, speed);
+      await sleep(800);
+      const advanced = await page.evaluate(before => film.currentTime !== before && !film.paused, t);
+      const e = await engine(`(() => {
+        const samples = new Float32Array(outputAnalyser.fftSize);
+        outputAnalyser.getFloatTimeDomainData(samples);
+        return { short: currentMovieMode && audioCtx.latencyHint === 'interactive', peak: Math.max(...samples),
+          active: guard.wet.gain.value > 0.99 && filters.steep.gain.value > 0.99 &&
+            Math.abs(bassNode.frequency.value - 100) < 0.01 && filters.second.gain.value > 0 && pitchWetGain.gain.value === 0 };
+      })()`);
+      readings.push({ speed, advanced, ...e });
+    }
+    return { ok: detected !== null && readings.every(r => r.advanced && r.active && r.short && r.peak > 0.01 && r.peak < 0.967), readings };
   });
 
   await check('keyboard', 'Enter on "Next preset" steps again and again, and the Movie button says whether it is automatic', async () => {

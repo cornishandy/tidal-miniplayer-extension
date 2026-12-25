@@ -57,7 +57,7 @@ class PhysicsView {
       stageBypass: { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false }
     };
     this.isCapturing = false;
-    this.sampleRate = 48000; // the response is drawn for this rate (Chrome's usual; below 20 kHz 96 kHz differs by < 0.1 dB)
+    this.sampleRate = 48000; // fallback until a live audio frame supplies the actual rate
     this.frame = null;      // latest { input: dB[72], output: dB[72] } or null when nothing is processed
     this.frames = 0;        // draws of a live frame (used by the test harness)
     this.animFrameId = null;
@@ -114,7 +114,7 @@ class PhysicsView {
   }
 
   updateState(params, isCapturing) {
-    if (params) this.params = { ...this.params, ...params, stageBypass: { ...(params.stageBypass || this.params.stageBypass) } };
+    if (params) this.params = { ...this.params, bassShape: undefined, hpfSlope: undefined, ...params, stageBypass: { ...(params.stageBypass || this.params.stageBypass) } };
     if (typeof isCapturing === 'boolean') this.isCapturing = isCapturing;
     this.syncTheme();
     this.resize();
@@ -128,6 +128,10 @@ class PhysicsView {
     const had = !!this.frame;
     this.frame = frame && frame.input && frame.output ? frame : null;
     if (this.frame) {
+      if (Number.isFinite(frame.sampleRate) && frame.sampleRate > 0 && frame.sampleRate !== this.sampleRate) {
+        this.sampleRate = frame.sampleRate;
+        this.drawBode();
+      }
       if (!this.animFrameId) this.animFrameId = requestAnimationFrame(() => this.renderLive());
     } else if (had || this.animFrameId) {
       if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
@@ -280,21 +284,22 @@ class PhysicsView {
     // switched-off HPF sits at 20 Hz; the whole-chain bypass routes around everything (flat).
     const fs = this.sampleRate;
     const flat = p.bypass === true;
+    const spec = filterSettings(p, off);
+    const hp = flat ? [] : (spec.steep ? STEEP_Q : [0.707]).map(q => webAudioBiquad('highpass', spec.hpf, q, 0, fs));
     const stages = flat ? [] : [
-      webAudioBiquad('highpass', off.hpf ? 20 : (p.hpf || 30), 0.707, 0, fs),
-      ...(off.bass || !p.bass ? [] : [webAudioBiquad('lowshelf', 120, 1, p.bass, fs)]),
+      ...[spec.first, spec.second].filter(Boolean).map(gain => webAudioBiquad('lowshelf', spec.shelf, 1, gain, fs)),
       ...(off.mid || !p.mid ? [] : [webAudioBiquad('peaking', 1000, 0.8, p.mid, fs)]),
       ...(off.high || !p.high ? [] : [webAudioBiquad('highshelf', 5000, 1, p.high, fs)])
     ];
-    const hpf = stages[0] || null;
     const volDb = flat || off.gain ? 0 : 20 * Math.log10(Math.max(1e-3, p.gain || 1.0));
     const curve = [];
     let most = 0;
     for (let px = 0; px <= w; px += 2) {
       const f = 20 * Math.pow(1000, px / w);
       let eqDb = volDb;
-      for (const c of stages) if (c !== hpf) eqDb += biquadDb(c, f, fs);
-      const totalDb = hpf ? eqDb + biquadDb(hpf, f, fs) : eqDb;
+      for (const c of stages) eqDb += biquadDb(c, f, fs);
+      let totalDb = eqDb;
+      for (const c of hp) totalDb += biquadDb(c, f, fs);
       // The scale follows boosts and the EQ's own cuts; the HPF's roll-off is left to run off the bottom.
       most = Math.max(most, totalDb, -eqDb);
       curve.push([px, totalDb]);

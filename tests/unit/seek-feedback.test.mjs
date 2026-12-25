@@ -745,3 +745,25 @@ test('screen (1.5.14): the keyboard stays on its control through a preset change
   run('lockPresetOps(); unlockPresetOps()');
   assert.equal(doc.activeElement, doc.body);
 });
+
+test('a pending jump never moves the next track, even if both tracks have the same title', async () => {
+  for (const key of ['title', 'artist', 'trackUrl', 'mediaSrc']) {
+    const p = transport({ routes: { bar: () => true } });
+    p.state.duration = 600;
+    p.state[key] = 'first';
+    const pending = p.run('seekAudio(jumpTarget(30))');
+    p.state[key] = 'second';
+    assert.equal(p.run('jumpTarget(30)'), 35, key);
+    await p.time.advance(1500);
+    assert.equal((await pending).status, 'cancelled', key);
+    assert.deepEqual(p.calls, ['bar']);
+  }
+});
+
+test('a pending jump on the previous track cannot send Next on the new track', () => {
+  const p = screen();
+  p.run("currentTrackInfo.mediaSrc = 'first'; handleJump(30)");
+  p.run("currentTrackInfo = { ...currentTrackInfo, mediaSrc: 'second' }; handleJump(30)");
+  assert.equal(p.calls[1].m.command.type, 'SEEK_AUDIO');
+  assert.equal(p.calls[1].m.command.time, 35);
+});

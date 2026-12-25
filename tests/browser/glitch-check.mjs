@@ -143,6 +143,7 @@ const CUT = {
 };
 
 const SCENARIOS = {
+  guard: { name: 'Bass guard + Tight + Steep', cut: [], params: { bass: 18, bassShape: 'tight', hpfSlope: 24, autoBalance: true }, dynamics: { bassGuard: true } },
   a: { name: 'as built (1.5.1 defaults)', cut: [] },
   b: { name: 'pitch worklet disconnected', cut: ['pitch'] },
   c: { name: 'pitch + dynamics worklets disconnected', cut: ['pitch', 'dynamics'] },
@@ -190,6 +191,7 @@ try {
     if (sc.live) { await popup.reload(); await sleep(1500); }
     if (STRESS) { const r = await evalOffscreen(`(async () => { await audioCtx.audioWorklet.addModule(chrome.runtime.getURL('stress.worklet.js'));
       const n = new AudioWorkletNode(audioCtx, 'stress', { processorOptions: { iters: ${STRESS > 1 ? STRESS : 0}, burstMs: ${BURST} } }); const g = audioCtx.createGain(); g.gain.value = 0; window.__stress = []; n.port.onmessage = (e) => window.__stress.push(e.data); sourceNode.connect(n); n.connect(g); g.connect(audioCtx.destination); return true; })()`); if (r.error) throw new Error('stress: ' + r.error); }
+    if (sc.dynamics) await evalOffscreen(`updateDynamics(${JSON.stringify(sc.dynamics)})`);
     if (sc.params) await evalOffscreen(`updateParams(${JSON.stringify(sc.params)})`);
     for (const c of sc.cut) { const r = await evalOffscreen(`(() => { ${CUT[c]} return true; })()`); if (r.error) throw new Error(`${c}: ${r.error}`); }
     await sleep(2500); // settle

@@ -6,13 +6,15 @@ Written 2026-10-03 at your request ("tell me more about what good is here and wh
 
 ![Why the leveler can sound squashed, and what the switches do](diagrams/leveler-explained-2026-10-04.png)
 
-## The switches (1.5.0)
+## The switches
+
+For the new bass filters and a starting point for films, see [Bass guard and filter shapes](#bass-guard-and-filter-shapes).
 
 | Row | Tag or menu | Entries | What each one is |
 |---|---|---|---|
-| Leveler (the AUTO row) | menu | **Full band** · Slow release · Bass only | Full band: the original (Chrome's compressor: threshold −18 dBFS, knee 20 dB, 3.5:1, attack 10 ms, release 200 ms; it also lifts the level a little, about +3 dB on a quiet signal, measured). Slow release: the same compressor letting go over 600 ms instead of 200 ms, so it breathes less between kicks and recovers more slowly after a loud passage. Bass only: a separate leveler that acts only below 150 Hz (the mix is split with a Linkwitz-Riley crossover; threshold −20 dBFS RMS, knee 20 dB, 3.5:1, attack 10 ms, release 200 ms, no lift); voice and hi-hats never pass through it. |
+| Leveler (the AUTO row) | menu | **Full band** · Slow release · Bass only · Bass guard | Full band: the original (Chrome's compressor: threshold −18 dBFS, knee 20 dB, 3.5:1, attack 10 ms, release 200 ms; it also lifts the level a little, about +3 dB on a quiet signal, measured). Slow release: the same compressor letting go over 600 ms instead of 200 ms, so it breathes less between kicks and recovers more slowly after a loud passage. Bass only: a separate leveler that acts only below 150 Hz (the mix is split with a Linkwitz-Riley crossover; threshold −20 dBFS RMS, knee 20 dB, 3.5:1, attack 10 ms, release 200 ms, no lift); voice and hi-hats never pass through it. Bass guard (1.5.15) levels the upper band independently and trims the bass after Master. |
 | Loudness match (MATCH row) | tag | off · on | On: the level is trimmed automatically so the processed music is as loud as the untouched tab, measured the way streaming services measure loudness (ITU-R BS.1770 K-weighting) over about three seconds; the trim moves slowly (0.4 s) and stays within −14 to +6 dB. You hear tone, not loudness; AUTO's lift disappears too, which makes AUTO on and off a fair comparison. Master Volume still adds on top. |
-| Limiter (LIM row) | menu | **Fast** · Look-ahead | Fast: the original (threshold −0.3 dBFS, 20:1, attack 1 ms, release 50 ms; the fastest peaks slip past to the ceiling). Look-ahead: the audio is delayed 5 ms and the gain is lowered smoothly before each peak arrives, so no sample ever passes 0.93 (−0.63 dBFS) and the ceiling has nothing to do. Measured at the worst settings, its distortion products are 25 to 40 dB lower than Fast's. Adds 5 ms of delay only while selected. |
+| Limiter (LIM row) | menu | **Fast** · Look-ahead | Fast: the original (threshold −0.3 dBFS, 20:1, attack 1 ms, release 50 ms; the fastest peaks slip past to the ceiling). Look-ahead: the audio is delayed 5 ms and the gain is lowered smoothly before each peak arrives, so no sample ever passes 0.93 (−0.63 dBFS) and the ceiling has nothing to do. Measured at the worst settings, its distortion products are 25 to 40 dB lower than Fast's. It replaces the roughly 6 ms delay of Fast, saving about 1 ms. |
 | Ceiling (CEIL row) | menu | **Clean** · Warm | Clean: the original (nothing below −0.63 dBFS, a bend to −0.3 dBFS above). Warm: a soft clip (0.966·tanh) that rounds the loudest peaks gradually from about −10 dBFS up, like tape; a deliberate, gentle distortion, 4× oversampled to keep it clean. Still never above −0.3 dBFS. |
 
 Bold = the default = the 1.4.0 sound. From 1.5.8, saving or updating a preset stores these modes with it, and picking that preset or pressing Reset brings them back. A preset saved earlier, and every factory preset, still leaves the modes as they are, so you can still compare a mode across those. They persist.
@@ -79,11 +81,11 @@ Kept at your request of 2026-10-04 ("let's remember that note"). With MATCH on, 
 | Slower leveler release | Let go in 600 ms instead of 200 ms | Less pumping on dense bass | Slower recovery after a loud passage | Leveler → Slow release |
 | Bass-only (multiband) leveler | Level only below 150 Hz | Voice and hats duck much less (the limiter can still turn the whole mix down); the usual design for bass boosters | It turns the boosted bass down too (no make-up gain), so a big boost is partly taken back; the kick can sound a little less tied to the rest | Leveler → Bass only |
 | Automatic gain compensation | Keep the loudness where the untouched tab had it | You hear tone, not loudness; the limiter rests | The trim follows the music over a few seconds (section changes can be heard as a slow level change) | MATCH tag |
-| Look-ahead limiter | See peaks 5 ms early and turn down before them | Cleaner peaks, nothing left for the ceiling | 5 ms of delay while selected | Limiter → Look-ahead |
+| Look-ahead limiter | See peaks 5 ms early and turn down before them | Cleaner peaks, nothing left for the ceiling | 5 ms total, about 1 ms shorter than Fast | Limiter → Look-ahead |
 | Gentle saturation instead of a hard ceiling | Round the loudest peaks deliberately | Some like the warmth on bass | It is distortion by design; not transparent | Ceiling → Warm |
 | True-peak (oversampled) ceiling | Catch peaks that appear between samples in the DAC | Safer on some DACs | Extra CPU for a case the measurements have not shown | not built |
 
-Guide: pumping points to Bass only or Slow release; fizz at peaks to Look-ahead; "simply too loud" to MATCH. The bars tell you which stage was working when you heard it.
+For pumping on bass hits, try Bass guard, Bass only or Slow release. Try Look-ahead for fizzy peaks and MATCH when the whole mix gets too loud. The bars tell you which stage was working when you heard it.
 
 ## How to run the check
 
@@ -91,3 +93,27 @@ Guide: pumping points to Bass only or Slow release; fizz at peaks to Look-ahead;
 2. Play a bass-heavy track you know well, at the volume you normally use, for a minute. Then a track with a clear voice and hi-hats.
 3. Listen for the table above. Flip the AUTO switch off and on while a loud passage plays; flip AUDIO EQ off and on.
 4. Report one of: "clean"; or the preset, the track, roughly when, and which row of the table it sounded like.
+
+## Bass guard and filter shapes
+
+Start at Bass +12 to +18 dB with Master at 100%. Keep the settings you already like for comparison.
+
+1. Turn AUTO on and use the Leveler menu to switch between Full band and Bass guard. Listen to the voice during a bass hit. Guard levels the band above 150 Hz separately, then trims deep peaks after MATCH and Master. The AUTO bar shows that bass reduction. Guard trades some bass level for steadier voices. AUTO off bypasses both parts.
+2. Click the name **Bass Boost** for **Tight Bass** or **Deep Bass**. Tight keeps punch while boosting less around 200 Hz. Deep concentrates the lift lower. The LOW tag still toggles the whole boost.
+3. Click the name **HPF** to switch from 12 to 24 dB per octave. Steep HPF can remove rumble, but turning its frequency too high removes useful bass too. Switching off the HPF tag restores the original 20 Hz safety filter.
+4. Return to Bass Boost, HPF and Full band for the original settings. Save or Update only if you want to remember the new choices. EQ-only presets continue to leave the Leveler alone.
+
+### Synthetic kick test
+
+The real engine rendered the same kick and steady tones in an offline Chrome audio context at 48 and 96 kHz. Values are the change in level of a 1009 Hz probe between its 2nd and 95th percentiles, measured in 20 ms windows. This estimates pumping. It cannot measure speech intelligibility.
+
+| Bass | Full band | Bass guard |
+|---|---:|---:|
+| +12 dB | 7.1–7.2 dB | 0.4 dB |
+| +18 dB | 12.8–12.9 dB | 0.7 dB |
+| +24 dB | 17.2–17.3 dB | 1.2 dB |
+| +56 dB | 24.6–25.1 dB | 19.4 dB |
+
+At +56 dB, reduce the boost first. The final limiter can still affect everything. The +18 dB Full band render matched the previous build sample for sample at both rates. To repeat, run `node tests/browser/bass-modes.mjs <scratch-build> <previous-build>` from the repo root.
+
+For films, check **MOVIE · AUTO**. If audio falls behind after an interruption, switching Movie off and on rebuilds the buffer. Shift-click restores automatic detection. See the [timing tests](evidence/film-sync-2026-12-25.md) for limitations.

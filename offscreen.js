@@ -54,7 +54,9 @@ let reviveTimer = null, reviveTries = 0, revivedAt = 0;
 const engineStalled = () => isCapturing && !!audioCtx && audioCtx.state === 'suspended';
 
 function watchContext(ctx) {
-  ctx.onstatechange = ctx.onerror = () => { if (ctx === audioCtx && engineStalled() && !reviveTimer) reviveLater(); };
+  const check = () => { if (ctx === audioCtx && engineStalled() && !reviveTimer) reviveLater(); };
+  ctx.onstatechange = ctx.onerror = check;
+  check(); // The output may have stopped while the worklets were loading.
 }
 
 function reviveLater() {
@@ -66,8 +68,8 @@ function reviveLater() {
   }
   const mine = reviveTimer = setTimeout(async () => {
     if (engineStalled()) await setMovieMode(currentMovieMode).catch(() => {}); // the same mode again: a stalled graph is rebuilt
-    revivedAt = Date.now();
     if (reviveTimer !== mine) return; // stopped or started anew meanwhile
+    revivedAt = Date.now();
     reviveTimer = null;
     if (engineStalled()) reviveLater();
   }, REVIVE_WAIT_MS);
@@ -121,13 +123,14 @@ const LOOKAHEAD_TRUE_PEAK = true;
 const DEFAULT_DYNAMICS = { leveler: 'full', match: false, limiter: 'fast', ceiling: 'clean' };
 let currentDynamics = { ...DEFAULT_DYNAMICS };
 let dynError = null;                                       // set if the worklet module could not be loaded
+let filters = null, guard = null;
 let levelerOut = null;                                     // the sum of whichever leveler path is open
 let bandLevelerNode = null, bandLevelerGain = null;        // AUTO "Bass only"
 let matchNode = null, matchDryGain = null, matchWetGain = null; // MATCH (loudness match)
 let limiterFastGain = null, lookaheadNode = null, lookaheadGain = null, limiterOut = null; // LIM
 let warmPreGain = null, warmShaper = null, ceilingCleanGain = null, ceilingWarmGain = null, outputSum = null; // CEIL
 let ceilingTap = null, ceilingBuf = null;                  // meter: what the ceiling is being asked to bend
-const dynMeters = { band: 0, trim: 0, lookahead: 0 };     // last figures posted by the worklets
+const dynMeters = { guard: 0, band: 0, trim: 0, lookahead: 0 };     // last figures posted by the worklets
 
 // Live display taps: what the tab sends (before the chain) and what you hear (after the ceiling).
 let inputAnalyser = null;
@@ -169,6 +172,8 @@ const ceilingWarmOf = (ax) => CEILING_MAX * Math.tanh(Math.min(ax, 2) / CEILING_
 function normaliseDynamics(d) {
   const x = d || {};
   return {
+    // Keep the original leveler vocabulary for older Movie Sound readers.
+    ...(x.bassGuard === true ? { bassGuard: true } : {}),
     leveler: ['full', 'slow', 'bass'].includes(x.leveler) ? x.leveler : 'full',
     match: x.match === true,
     limiter: ['fast', 'lookahead'].includes(x.limiter) ? x.limiter : 'fast',
@@ -180,6 +185,7 @@ function normaliseDynamics(d) {
 function effectiveDynamics() {
   const d = currentDynamics;
   return {
+    ...(d.bassGuard && guard?.ready ? { bassGuard: true } : {}),
     leveler: d.leveler === 'bass' && !bandLevelerNode ? 'full' : d.leveler,
     match: d.match && !!matchNode,
     limiter: d.limiter === 'lookahead' && !lookaheadNode ? 'fast' : d.limiter,
@@ -261,11 +267,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case 'UPDATE_AUDIO_PARAMS':
     case 'UPDATE_PARAMS':
+      // The worker sends a complete EQ snapshot. A legacy preset has neither mode.
+      if (message.target === 'offscreen' && message.type === 'UPDATE_AUDIO_PARAMS') {
+        delete currentParams.bassShape;
+        delete currentParams.hpfSlope;
+      }
       updateParams(message.params);
       sendResponse(latencyFields({ success: true, currentParams }));
       return true;
 
     case 'SET_DYNAMICS':
+      if (message.target === 'offscreen') delete currentDynamics.bassGuard;
       updateDynamics(message.dynamics);
       sendResponse({ success: true, dynamics: currentDynamics });
       return true;
@@ -277,7 +289,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'GET_AUDIO_FRAME':
       // One snapshot of both spectra, in dB (0 = full-scale sine), for the popup's live display.
       if (isCapturing && inputAnalyser && outputAnalyser && audioCtx) {
-        sendResponse({ isCapturing: true, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
+        sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
       } else {
         sendResponse({ isCapturing: false });
       }
@@ -309,7 +321,7 @@ function dynamicsFrame() {
   const dyn = effectiveDynamics();
   const compOff = bypassState().comp;
   const r1 = (v) => Math.round(v * 10) / 10;
-  const leveler = compOff ? 0 : dyn.leveler === 'bass' ? dynMeters.band : Math.max(0, -(autoBalanceComp ? autoBalanceComp.reduction : 0));
+  const leveler = compOff ? 0 : dyn.bassGuard ? dynMeters.guard : dyn.leveler === 'bass' ? dynMeters.band : Math.max(0, -(autoBalanceComp ? autoBalanceComp.reduction : 0));
   const match = dyn.match ? dynMeters.trim : 0;
   const limiter = dyn.limiter === 'lookahead' ? dynMeters.lookahead : Math.max(0, -(masterLimiter ? masterLimiter.reduction : 0));
   let ceiling = 0, peak = 0;
@@ -341,6 +353,8 @@ async function startCaptureBody(streamId, initialParams = {}, initialDynamics = 
       return latencyFields({ success: false, stale: true, error: 'Capture stopped while queued' });
     }
 
+    delete currentParams.bassShape;
+    delete currentParams.hpfSlope;
     Object.assign(currentParams, initialParams || {});
     if (initialDynamics) currentDynamics = normaliseDynamics(initialDynamics);
 
@@ -395,6 +409,7 @@ async function startCaptureBody(streamId, initialParams = {}, initialDynamics = 
     outputSum.connect(audioCtx.destination);
     isCapturing = true;
     currentMovieMode = !!wantMovie;
+    watchContext(audioCtx);
     return latencyFields({ success: true, isCapturing: true });
   } catch (err) {
     if (stream && currentStream === stream) {
@@ -460,6 +475,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
           if (name === 'lookahead-limiter' && lookaheadNode !== node) return;
           if (name === 'loudness-match' && matchNode !== node) return;
           const d = e.data || {};
+          if (name === 'bass-guard' && typeof d.red === 'number') dynMeters.guard = d.red;
           if (name === 'band-leveler' && typeof d.red === 'number') dynMeters.band = d.red;
           if (name === 'lookahead-limiter' && typeof d.red === 'number') dynMeters.lookahead = d.red;
           if (name === 'loudness-match' && typeof d.trim === 'number') dynMeters.trim = d.trim;
@@ -484,13 +500,24 @@ async function buildAudioGraph(stream, movieMode, gen) {
     // module was loading has to be the value this graph is installed with; Movie mode forces 0.
     if (builtPitch) builtPitch.parameters.get('semitones').value = pitchTarget(!!movieMode);
     const off = bypassState();
-    hpfNode.frequency.value = off.hpf ? 20 : currentParams.hpf;
-    hpfNode.Q.value = 0.707; // Butterworth response
+    hpfNode.Q.value = 0.707; // legacy Web Audio Q, in dB
+    const filters = {
+      normal: ctx.createGain(), steep: ctx.createGain(),
+      pair: STEEP_Q.map(q => {
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.Q.value = q;
+        return hp;
+      }),
+      second: ctx.createBiquadFilter()
+    };
+    filters.second.type = 'lowshelf';
+    filters.second.frequency.value = 100;
 
     const bassNode = ctx.createBiquadFilter();
     bassNode.type = 'lowshelf';
     bassNode.frequency.value = 120;
-    bassNode.gain.value = off.bass ? 0 : currentParams.bass;
+    configureFilters({ hpfNode, bassNode, filters }, off, ctx.currentTime, true);
 
     const midNode = ctx.createBiquadFilter();
     midNode.type = 'peaking';
@@ -516,6 +543,23 @@ async function buildAudioGraph(stream, movieMode, gen) {
     const levelerOut = ctx.createGain();
     const bandLevelerGain = ctx.createGain();
     const builtBand = dynReady ? makeDyn('band-leveler', 1) : null;
+
+    const guard = {
+      voice: dynReady ? makeDyn('voice-leveler', 1) : null,
+      bass: dynReady ? makeDyn('bass-guard', 1) : null,
+      voiceGain: ctx.createGain(), wet: ctx.createGain(), dry: ctx.createGain(),
+      sum: ctx.createGain()
+    };
+    guard.ready = !!(guard.voice && guard.bass);
+    if (guard.ready) {
+      // Treat both halves as one switch even if only one worklet fails.
+      guard.voice.onprocessorerror = guard.bass.onprocessorerror = () => {
+        guard.ready = false;
+        if (audioCtx !== ctx) return;
+        dynError = 'Bass guard unavailable';
+        applyRoutingState();
+      };
+    }
 
     const matchDryGain = ctx.createGain();
     const matchWetGain = ctx.createGain();
@@ -571,7 +615,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
       dynError: dynErrorLocal,
       directPassThroughGain,
       dspPathGain,
-      hpfNode,
+      hpfNode, filters, guard,
       bassNode,
       midNode,
       highNode,
@@ -610,14 +654,23 @@ async function buildAudioGraph(stream, movieMode, gen) {
     sourceNodeLocal.connect(directPassThroughGain);
     sourceNodeLocal.connect(dspPathGain);
     dspPathGain.connect(pitchDryGain);
-    pitchDryGain.connect(hpfNode);
+    const connectFilters = input => {
+      input.connect(hpfNode);
+      input.connect(filters.pair[0]);
+    };
+    connectFilters(pitchDryGain);
     if (builtPitch) {
       dspPathGain.connect(builtPitch);
       builtPitch.connect(pitchWetGain);
-      pitchWetGain.connect(hpfNode);
+      connectFilters(pitchWetGain);
     }
-    hpfNode.connect(bassNode);
-    bassNode.connect(midNode);
+    hpfNode.connect(filters.normal);
+    filters.normal.connect(bassNode);
+    filters.pair[0].connect(filters.pair[1]);
+    filters.pair[1].connect(filters.steep);
+    filters.steep.connect(bassNode);
+    bassNode.connect(filters.second);
+    filters.second.connect(midNode);
     midNode.connect(highNode);
 
     highNode.connect(autoBalanceComp);
@@ -643,11 +696,21 @@ async function buildAudioGraph(stream, movieMode, gen) {
       matchWetGain.connect(volumeGain);
     }
 
-    volumeGain.connect(masterLimiter);
+    if (guard.ready) {
+      highNode.connect(guard.voice);
+      guard.voice.connect(guard.voiceGain);
+      guard.voiceGain.connect(levelerOut);
+      volumeGain.connect(guard.bass);
+      guard.bass.connect(guard.wet);
+      guard.wet.connect(guard.sum);
+    }
+    volumeGain.connect(guard.dry);
+    guard.dry.connect(guard.sum);
+    guard.sum.connect(masterLimiter);
     masterLimiter.connect(limiterFastGain);
     limiterFastGain.connect(limiterOut);
     if (builtLookahead) {
-      volumeGain.connect(builtLookahead);
+      guard.sum.connect(builtLookahead);
       builtLookahead.connect(lookaheadGain);
       lookaheadGain.connect(limiterOut);
     }
@@ -673,7 +736,6 @@ async function buildAudioGraph(stream, movieMode, gen) {
 
 function installGraph(g) {
   audioCtx = g.audioCtx;
-  watchContext(audioCtx);
   sourceNode = g.sourceNode;
   pitchNode = g.pitchNode;
   pitchError = g.pitchError;
@@ -684,6 +746,8 @@ function installGraph(g) {
   dynError = g.dynError;
   directPassThroughGain = g.directPassThroughGain;
   dspPathGain = g.dspPathGain;
+  filters = g.filters;
+  guard = g.guard;
   hpfNode = g.hpfNode;
   bassNode = g.bassNode;
   midNode = g.midNode;
@@ -774,12 +838,12 @@ async function setMovieModeBody(requestedMode, myGen) {
   const oldBand = bandLevelerNode;
   const oldMatch = matchNode;
   const oldLa = lookaheadNode;
-  for (const n of [oldPitch, oldBand, oldMatch, oldLa]) if (n && n.port) n.port.onmessage = null;
+  for (const n of [oldPitch, oldBand, oldMatch, oldLa, guard?.bass, guard?.voice]) if (n && n.port) n.port.onmessage = null;
   clearTimeout(pitchHoldTimer);
   pitchHoldTimer = null;
   pitchPrimed = false;
   pitchHoldUntil = 0;
-  dynMeters.band = dynMeters.trim = dynMeters.lookahead = 0;
+  dynMeters.guard = dynMeters.band = dynMeters.trim = dynMeters.lookahead = 0;
 
   installGraph(g);
   currentMovieMode = want;
@@ -788,17 +852,20 @@ async function setMovieModeBody(requestedMode, myGen) {
   directPassThroughGain.connect(audioCtx.destination);
   try { if (oldSource) oldSource.disconnect(); } catch (_) {}
   if (oldCtx && oldCtx !== audioCtx) oldCtx.close().catch(() => {});
+  watchContext(audioCtx);
   return latencyFields({ success: true, isCapturing: true });
 }
 
 function cleanupCaptureState() {
-  for (const n of [pitchNode, bandLevelerNode, matchNode, lookaheadNode]) {
+  for (const n of [pitchNode, bandLevelerNode, matchNode, lookaheadNode, guard?.bass, guard?.voice]) {
     if (n && n.port) n.port.onmessage = null;
   }
   clearTimeout(pitchHoldTimer);
   pitchHoldTimer = null;
   clearTimeout(reviveTimer);
   reviveTimer = null;
+  reviveTries = revivedAt = 0;
+  filters = guard = null;
   if (currentStream) {
     currentStream.getTracks().forEach(track => track.stop());
     currentStream = null;
@@ -821,7 +888,7 @@ function cleanupCaptureState() {
   limiterFastGain = lookaheadNode = lookaheadGain = limiterOut = null;
   warmPreGain = warmShaper = ceilingCleanGain = ceilingWarmGain = outputSum = null;
   ceilingTap = null;
-  dynMeters.band = dynMeters.trim = dynMeters.lookahead = 0;
+  dynMeters.guard = dynMeters.band = dynMeters.trim = dynMeters.lookahead = 0;
 }
 
 function stopCapture() {
@@ -837,6 +904,21 @@ function updateDynamics(d) {
   applyRoutingState();
 }
 
+function configureFilters(g, off, now, immediate = false) {
+  const spec = filterSettings(currentParams, off);
+  const set = (param, value) => {
+    if (immediate) param.value = value;
+    else param.setTargetAtTime(value, now, 0.03);
+  };
+  set(g.hpfNode.frequency, spec.hpf);
+  for (const hp of g.filters.pair) set(hp.frequency, spec.hpf);
+  set(g.filters.normal.gain, spec.steep ? 0 : 1);
+  set(g.filters.steep.gain, spec.steep ? 1 : 0);
+  set(g.bassNode.frequency, spec.shelf);
+  set(g.bassNode.gain, spec.first);
+  set(g.filters.second.gain, spec.second);
+}
+
 function updateParams(newParams) {
   if (!newParams) return;
   Object.assign(currentParams, newParams);
@@ -847,8 +929,7 @@ function updateParams(newParams) {
   const rampTime = 0.03; // 30ms smooth crossfade to eliminate pops
   const off = bypassState();
 
-  if (hpfNode) hpfNode.frequency.setTargetAtTime(off.hpf ? 20 : (currentParams.hpf || 30), now, rampTime);
-  if (bassNode) bassNode.gain.setTargetAtTime(off.bass ? 0 : (currentParams.bass || 0), now, rampTime);
+  if (filters) configureFilters({ hpfNode, bassNode, filters }, off, now);
   if (midNode) midNode.gain.setTargetAtTime(off.mid ? 0 : (currentParams.mid || 0), now, rampTime);
   if (highNode) highNode.gain.setTargetAtTime(off.high ? 0 : (currentParams.high || 0), now, rampTime);
   if (volumeGain) volumeGain.gain.setTargetAtTime(off.gain ? 1.0 : (currentParams.gain || 1.0), now, rampTime);
@@ -863,7 +944,7 @@ function applyRoutingState({ immediate = false } = {}) {
     audioCtx, pitchNode, pitchPrimed, pitchHoldUntil,
     dspPathGain, directPassThroughGain, autoBalanceWetGain, autoBalanceBypassGain, bandLevelerGain, autoBalanceComp,
     matchWetGain, matchDryGain, lookaheadGain, limiterFastGain, ceilingWarmGain, ceilingCleanGain, pitchWetGain, pitchDryGain,
-    bandLevelerNode, matchNode, lookaheadNode,
+    bandLevelerNode, matchNode, lookaheadNode, guard,
     movieMode: currentMovieMode
   }, { immediate });
 }
@@ -907,8 +988,17 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
 
   // AUTO: off = the dry path; on = the 1.4.0 compressor ("Full band", or "Slow release" = the same with a 0.6 s
   // release instead of 0.2 s) or the bass-only leveler.
-  const useBand = !isCompBypassed && dyn.leveler === 'bass';
-  set(g.autoBalanceWetGain, !isCompBypassed && !useBand ? 1.0 : 0.0);
+  const useGuard = !isCompBypassed && d.bassGuard && g.guard?.ready;
+  if (g.guard) {
+    set(g.guard.voiceGain, useGuard ? 1 : 0);
+    set(g.guard.wet, useGuard ? 1 : 0);
+    set(g.guard.dry, useGuard ? 0 : 1);
+    for (const node of [g.guard.voice, g.guard.bass]) {
+      if (node) set(node.parameters.get('active'), useGuard ? 1 : 0);
+    }
+  }
+  const useBand = !isCompBypassed && !useGuard && dyn.leveler === 'bass';
+  set(g.autoBalanceWetGain, !isCompBypassed && !useBand && !useGuard ? 1.0 : 0.0);
   set(g.autoBalanceBypassGain, isCompBypassed ? 1.0 : 0.0);
   set(g.bandLevelerGain, useBand ? 1.0 : 0.0);
   if (g.autoBalanceComp) {

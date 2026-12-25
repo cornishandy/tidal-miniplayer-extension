@@ -46,7 +46,7 @@ test('fallback window is the working undocked popup, not the broken miniplayer p
 });
 
 test('no network code: the shipped scripts never contact Tidal or any server', () => {
-  for (const f of ['background.js', 'content.js', 'page-bridge.js', 'movie-sound-link.js', 'popup.js', 'offscreen.js', 'physics-view.js', 'pitch-shifter.worklet.js', 'dynamics.worklet.js']) {
+  for (const f of ['background.js', 'content.js', 'page-bridge.js', 'movie-sound-link.js', 'popup.js', 'offscreen.js', 'filter-modes.js', 'physics-view.js', 'pitch-shifter.worklet.js', 'dynamics.worklet.js']) {
     const src = readFileSync(join(root, f), 'utf8');
     assert.doesNotMatch(src, /\bfetch\s*\(|XMLHttpRequest|tidal\.com\/v1|api\.tidal\.com/, `${f} contains network code`);
   }
@@ -99,7 +99,7 @@ test('keyboard and screen-reader access: sliders and icon-only controls have nam
   assert.equal((popup.match(/class="band-tag" aria-pressed="true"/g) || []).length, 7, 'every band button starts as pressed (on)');
   assert.match(popup, /class="band-tag" aria-pressed="false" data-band="match"/, 'the loudness match starts off (1.5.0 default = the 1.4.0 chain)');
   assert.equal((popup.match(/<span class="band-tag static" title="[^"]+"/g) || []).length, 2, 'LIM and CEIL are labelled, always-on tags');
-  for (const m of popup.matchAll(/<select[^>]*class="mode-select"[^>]*>/g)) assert.match(m[0], /aria-label="[^"]+"/, `mode menu without a name: ${m[0]}`);
+  for (const m of popup.matchAll(/<select[^>]*class="(?:mode|filter)-select"[^>]*>/g)) assert.match(m[0], /aria-label="[^"]+"/, `mode menu without a name: ${m[0]}`);
   for (const m of popup.matchAll(/<div class="gr-meter"[^>]*>/g)) assert.match(m[0], /role="meter" aria-label="[^"]+" aria-valuemin="0" aria-valuemax="12" aria-valuenow="0"/, `meter without a name or range: ${m[0]}`);
   assert.match(popup, /id="hint" role="status" aria-live="polite"/);
 });
@@ -218,5 +218,5 @@ test('silence proof (1.5.14): only a browser that really carries --disable-audio
   assert.equal(problem(main('--headless --disable-audio-output'), audio('--disable-audio-output')), null);
   assert.match(problem(main('--mute-audio')), /missing/, '--mute-audio alone is not enough');
   assert.match(problem(main('--disable-audio-output'), audio('--mute-audio')), /missing/, 'the audio process counts too');
-  assert.match(problem('  9 /x/Google Chrome --user-data-dir=/home/other --disable-audio-output'), /not found/, 'another browser proves nothing');
+  assert.match(problem('  9 /x/Google Chrome --user-data-dir=/tmp/other-profile --disable-audio-output'), /not found/, 'another browser proves nothing');
 });

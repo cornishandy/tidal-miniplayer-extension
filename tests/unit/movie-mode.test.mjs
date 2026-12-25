@@ -140,10 +140,10 @@ function loadOffscreen() {
     } }
   };
   vm.createContext(sandbox);
-  vm.runInContext(read('offscreen.js') + `
+  vm.runInContext(read('filter-modes.js') + '\n' + read('offscreen.js') + `
     globalThis.__movieTest = () => ({
       currentStream, audioCtx, isCapturing, pitchNode, bandLevelerNode, matchNode, lookaheadNode,
-      bassNode, hpfNode, autoBalanceComp, currentMovieMode, captureGen, pitchHoldTimer, pitchPrimed, pitchWetGain, pitchDryGain, currentParams
+      bassNode, hpfNode, filters, guard, autoBalanceWetGain, autoBalanceComp, currentMovieMode, captureGen, pitchHoldTimer, pitchPrimed, pitchWetGain, pitchDryGain, currentParams
     });
     globalThis.__armHold = () => { pitchHoldTimer = setTimeout(() => { globalThis.__holdFired = true; }, 5000); };
     globalThis.__setDynamics = (d) => { currentDynamics = d; };
@@ -1558,6 +1558,9 @@ test('offscreen (1.5.14): after three failed tries the capture ends and says so,
     eng.setHangResume(false);
     const again = await eng.sandbox.startCapture('sid-2', {}, null, true);
     assert.equal(again.success, true, `${kind}: ${again.error}`);
+    die();
+    eng.timers.fire(); await drain();
+    assert.equal(eng.state().audioCtx?.state, 'running', 'a fresh capture gets its own recovery attempts');
   }
   // Well for a while in between: the count starts again.
   const eng = loadOffscreen();
@@ -1572,4 +1575,83 @@ test('offscreen (1.5.14): after three failed tries the capture ends and says so,
   }
   assert.equal(eng.state().isCapturing, true);
   assert.deepEqual(eng.messages, []);
+});
+
+test('Guard and filters follow the current graph, AUTO, stage bypass and worklet failure', async () => {
+  const eng = loadOffscreen();
+  const p = { hpf: 75, hpfSlope: 24, bass: 24, bassShape: 'tight', autoBalance: true };
+  await eng.sandbox.startCapture('sid', p, { bassGuard: true }, false);
+  const check = (expected) => {
+    const { guard, autoBalanceWetGain } = eng.state();
+    assert.equal(guard.bass.parameters.get('active').value, expected);
+    assert.equal(guard.voice.parameters.get('active').value, expected);
+    assert.equal(guard.voiceGain.gain.value, expected);
+    assert.equal(guard.wet.gain.value, expected);
+    assert.equal(guard.dry.gain.value, 1 - expected);
+    if (expected) assert.equal(autoBalanceWetGain.gain.value, 0);
+  };
+  const first = eng.state().guard;
+  check(1);
+  await eng.sandbox.setMovieMode(true);
+  first.bass.onprocessorerror();
+  check(1);
+  const { filters, bassNode, guard } = eng.state();
+  assert.equal(filters.steep.gain.value, 1);
+  assert.equal(filters.pair[1].frequency.value, 75);
+  assert.equal(bassNode.gain.value, 12);
+  assert.equal(filters.second.gain.value, 12);
+  await eng.call('UPDATE_PARAMS', { params: { stageBypass: { hpf: true, bass: true }, autoBalance: false } });
+  check(0);
+  assert.equal(filters.steep.gain.value, 0);
+  assert.equal(eng.state().hpfNode.frequency.value, 20);
+  assert.equal(bassNode.gain.value + filters.second.gain.value, 0);
+  await eng.call('UPDATE_PARAMS', { params: { stageBypass: {}, autoBalance: true, bassShape: 'deep' } });
+  check(1);
+  assert.equal(bassNode.frequency.value, 80);
+  assert.equal(bassNode.gain.value, 24);
+  assert.equal(filters.second.gain.value, 0);
+  guard.voice.onprocessorerror();
+  check(0);
+  assert.equal(eng.state().autoBalanceWetGain.gain.value, 1);
+});
+
+test('startup recovers an output suspended while the worklet was loading', async () => {
+  const eng = loadOffscreen();
+  eng.setHoldDyn(1);
+  const starting = eng.sandbox.startCapture('sid', {}, null, true);
+  await drain();
+  const dead = eng.contexts[0];
+  dead.state = 'suspended';
+  await eng.releaseModules();
+  assert.equal((await starting).success, true);
+  assert.equal(eng.timers.pending(), 1);
+  eng.timers.fire();
+  await drain();
+  assert.equal(dead.state, 'closed');
+  assert.equal(eng.state().audioCtx.state, 'running');
+  assert.equal(eng.state().audioCtx.latencyHint, 'interactive');
+  assert.equal(eng.gumCalls(), 1);
+  assert.equal(eng.timers.pending(), 0);
+});
+
+test('an idle embedded trailer gives up Movie mode when music starts in another frame', async () => {
+  for (const started of [false, true]) {
+    const bg = loadBackground();
+    await bg.ready();
+    const page = { ...nothing };
+    const trailer = { ...nothing, film: { ...inside.film, started } };
+    bg.videoByTab.set(7, { state: 'audio', frames: 1 });
+    bg.setFrames({ 0: page, 5: trailer });
+    await capture(bg, 7);
+    assert.equal(snap(bg).effective, true);
+    trailer.film.started = false;
+    page.heard = true;
+    bg.tabUpdated(7, { audible: true });
+    await drain();
+    for (let i = 0; i < 4; i++) {
+      bg.clock.now += 1500;
+      await bg.sandbox.pollCapturedTabVideo();
+    }
+    assert.equal(snap(bg).effective, false);
+  }
 });

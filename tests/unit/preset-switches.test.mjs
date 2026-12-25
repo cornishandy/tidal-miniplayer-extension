@@ -1572,7 +1572,7 @@ test('Sol r4 failed-pick: one rejected storage set restores confirmed A before M
 });
 
 const controlIds = ['preset-select', 'btn-save-preset', 'btn-update-preset', 'btn-delete-preset', 'btn-reset-defaults',
-  'slider-bass', 'slider-hpf', 'slider-mid', 'slider-high', 'slider-gain', 'slider-pitch', 'mode-leveler', 'mode-limiter', 'mode-ceiling',
+  'slider-bass', 'slider-hpf', 'slider-mid', 'slider-high', 'slider-gain', 'slider-pitch', 'mode-hpf', 'mode-bass', 'mode-leveler', 'mode-limiter', 'mode-ceiling',
   ...['hpf', 'bass', 'mid', 'high', 'comp', 'gain', 'pitch', 'match'].map(x => 'tag-' + x),
   ...['bass', 'hpf', 'mid', 'high', 'gain', 'pitch'].flatMap(x => [`nudge-${x}-up`, `nudge-${x}-down`])];
 const assertLocked = (p, locked) => controlIds.forEach(id => assert.equal(p.get(id).disabled, locked, id));
@@ -2072,4 +2072,40 @@ test('TAB-01: deceptive URL text never outranks a genuine Tidal host', async () 
   tabs = [{ id: 1, active: true, audible: true, url: 'https://example.com/' }];
   assert.equal((await bg.sandbox.findMediaTabForPlayer()).id, 1, 'generic media fallback remains');
   assert.equal((await bg.sandbox.findAudioCaptureTab(1)).id, 1, 'explicit capture remains');
+});
+
+test('filter modes round trip through Save, factory EQ, Update and legacy engine snapshots', async () => {
+  const bg = await seedSurfaces(), engine = attachSilentEngine(bg), p = openPopup(bg);
+  await p.idle();
+  const factories = snapshot(bg.local.presets);
+  p.mode('bass', 'tight'); await p.idle();
+  p.mode('hpf', '24'); await p.idle();
+  p.mode('leveler', 'guard'); await p.idle();
+  assert.equal(engine.state().dynamics.bassGuard, true);
+  assert.equal(engine.state().dynamics.leveler, 'full');
+  assert.equal(engine.state().params.bassShape, 'tight');
+  assert.equal(engine.state().params.hpfSlope, 24);
+  p.save('Cinema'); await p.idle();
+  assert.equal(bg.local.presets.Cinema.dynamics.bassGuard, true);
+  for (const key of Object.keys(factories)) assert.deepEqual(bg.local.presets[key], factories[key]);
+  p.select('Punchy Bass & Clarity'); await p.idle();
+  assert.equal(p.get('mode-hpf').value, '12');
+  assert.equal(p.get('mode-bass').value, 'classic');
+  assert.equal(engine.state().params.hpfSlope, undefined);
+  assert.equal(engine.state().params.bassShape, undefined);
+  assert.equal(engine.state().dynamics.bassGuard, true, 'EQ-only preset leaves switches alone');
+  p.select('A'); await p.idle();
+  assert.equal(engine.state().dynamics.bassGuard, undefined);
+  p.select('Cinema'); await p.idle();
+  assert.equal(p.get('mode-leveler').value, 'guard');
+  assert.equal(p.get('mode-bass').value, 'tight');
+  assert.equal(p.get('mode-hpf').value, '24');
+  p.mode('bass', 'deep'); await p.idle();
+  assert.match(p.state().badge, /Modified/);
+  p.mode('leveler', 'full'); await p.idle();
+  assert.equal(engine.state().dynamics.bassGuard, undefined);
+  p.update(); await p.idle();
+  assert.equal(bg.local.presets.Cinema.bassShape, 'deep');
+  assert.equal(bg.local.presets.Cinema.dynamics.bassGuard, undefined);
+  assert.match(p.state().badge, /Saved/);
 });

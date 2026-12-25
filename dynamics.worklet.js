@@ -260,3 +260,164 @@ class LookaheadLimiter extends AudioWorkletProcessor {
 registerProcessor('band-leveler', BandLeveler);
 registerProcessor('loudness-match', LoudnessMatch);
 registerProcessor('lookahead-limiter', LookaheadLimiter);
+
+// ---- Bass guard (two stages selected together) ----
+// Keep the highs out of the bass detector and vice versa. Both stages use
+// stereo-linked gains and the same flat-summing LR4 split as Bass only.
+class GuardSplit {
+  constructor() {
+    const lp = coefs('lowpass', XOVER_HZ, Math.SQRT1_2, sampleRate);
+    const hp = coefs('highpass', XOVER_HZ, Math.SQRT1_2, sampleRate);
+    this.lo1 = new Biquad(lp); this.lo2 = new Biquad(lp);
+    this.hi1 = new Biquad(hp); this.hi2 = new Biquad(hp);
+  }
+  run(x) {
+    this.lo = this.lo2.run(this.lo1.run(x));
+    this.hi = this.hi2.run(this.hi1.run(x));
+  }
+  clear() {
+    for (const f of [this.lo1, this.lo2, this.hi1, this.hi2]) f.x1 = f.x2 = f.y1 = f.y2 = 0;
+  }
+}
+
+class GuardStage extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [{ name: 'active', defaultValue: 0, automationRate: 'k-rate' }];
+  }
+  constructor() {
+    super();
+    this.left = new GuardSplit();
+    this.right = new GuardSplit();
+    this.running = false;
+  }
+  active(params) {
+    // Fade the parallel path out before parking it. Never replay a stale tail.
+    if (params.active[0] > 1e-5) return this.running = true;
+    if (this.running) {
+      this.left.clear(); this.right.clear();
+      this.reset();
+      this.running = false;
+    }
+    return false;
+  }
+}
+
+// Gain of Full band on a steady 1 kHz sine, measured at 1 dB peak steps
+// from -18 through +24 dBFS in Chrome. Below the knee it is constant.
+const VOICE_DB = [
+  2.86, 2.85, 2.82, 2.76, 2.67, 2.56, 2.43, 2.27, 2.08, 1.86, 1.61,
+  1.32, 1.00, 0.64, 0.24, -0.20, -0.68, -1.21, -1.78, -2.40, -3.06, -3.74,
+  -4.43, -5.13, -5.83, -6.53, -7.23, -7.93, -8.63, -9.32, -10.02, -10.72,
+  -11.41, -12.09, -12.77, -13.45, -14.13, -14.80, -15.47, -16.18, -16.89, -17.61, -18.32
+];
+class VoiceLeveler extends GuardStage {
+  constructor() {
+    super();
+    this.lowGain = 10 ** (2.87 / 20);
+    this.decay = Math.exp(-1 / (0.060 * sampleRate));
+    this.attack = onePole(0.010 / 16);
+    this.release = onePole(0.200 / 16);
+    this.high = new Float64Array(32);
+    this.reset();
+  }
+  reset() {
+    this.env = 0;
+    this.db = VOICE_DB[0];
+    this.gain = 10 ** (this.db / 20);
+  }
+  process(inputs, outputs, params) {
+    if (!this.active(params)) return true; // worklet outputs start each block at zero
+    const L = inputs[0][0], R = inputs[0][1] || L;
+    const out = outputs[0], a = this.left, b = this.right;
+    for (let start = 0; start < out[0].length; start += 16) {
+      const end = Math.min(start + 16, out[0].length);
+      for (let i = start, k = 0; i < end; i++, k += 2) {
+        a.run(L ? L[i] : 0); b.run(R ? R[i] : 0);
+        this.env = Math.max(Math.abs(a.hi), Math.abs(b.hi), this.env * this.decay);
+        this.high[k] = a.hi; this.high[k + 1] = b.hi;
+        out[0][i] = a.lo * this.lowGain;
+        if (out[1]) out[1][i] = b.lo * this.lowGain;
+      }
+      const x = Math.min(42, Math.max(0, 20 * Math.log10(this.env + 1e-9) + 18));
+      const j = Math.min(41, Math.floor(x));
+      const target = VOICE_DB[j] + (x - j) * (VOICE_DB[j + 1] - VOICE_DB[j]);
+      this.db += (target - this.db) * (target < this.db ? this.attack : this.release);
+      const gain = 10 ** (this.db / 20), step = (gain - this.gain) / (end - start);
+      for (let i = start, k = 0; i < end; i++, k += 2) {
+        this.gain += step;
+        out[0][i] += this.high[k] * this.gain;
+        if (out[1]) out[1][i] += this.high[k + 1] * this.gain;
+      }
+      this.gain = gain;
+    }
+    return true;
+  }
+}
+
+// After MATCH and Master, reserve room for the louder channel's upper band.
+// Smooth the minimum gain over a 2 ms window. The final limiter and ceiling
+// still protect the sum, including when the upper band alone is very loud.
+class BassGuard extends GuardStage {
+  constructor() {
+    super();
+    const n = this.size = Math.round(0.002 * sampleRate) + 1;
+    this.lowL = new Float32Array(n); this.lowR = new Float32Array(n);
+    this.highL = new Float32Array(n); this.highR = new Float32Array(n);
+    this.minima = new Float64Array(n + 1);
+    this.indices = new Float64Array(n + 1);
+    this.box = new Float64Array(n);
+    this.decay = Math.exp(-1 / (0.200 * sampleRate));
+    this.release = onePole(0.250);
+    this.reset();
+  }
+  reset() {
+    this.lowL.fill(0); this.lowR.fill(0); this.highL.fill(0); this.highR.fill(0);
+    this.box.fill(1); this.sum = this.size;
+    this.pos = this.head = this.tail = this.frame = this.blocks = this.env = 0;
+    this.gain = this.meter = 1;
+  }
+  process(inputs, outputs, params) {
+    if (!this.active(params)) return true;
+    const L = inputs[0][0], R = inputs[0][1] || L;
+    const out = outputs[0], a = this.left, b = this.right, n = this.size, cap = n + 1;
+    for (let i = 0; i < out[0].length; i++, this.frame++) {
+      a.run(L ? L[i] : 0); b.run(R ? R[i] : 0);
+      this.env = Math.max(Math.abs(a.hi), Math.abs(b.hi), this.env * this.decay);
+      const room = Math.max(0.25, 0.93 - this.env);
+      const peak = Math.max(Math.abs(a.lo), Math.abs(b.lo));
+      const target = peak > room ? room / peak : 1;
+
+      // Monotone deque, expiring before insertion so a full ring never looks empty.
+      if (this.head !== this.tail && this.indices[this.head] <= this.frame - n) this.head = (this.head + 1) % cap;
+      while (this.tail !== this.head) {
+        const prev = (this.tail + cap - 1) % cap;
+        if (this.minima[prev] < target) break;
+        this.tail = prev;
+      }
+      this.minima[this.tail] = target; this.indices[this.tail] = this.frame;
+      this.tail = (this.tail + 1) % cap;
+      const min = this.minima[this.head], pos = this.pos;
+      this.gain = min < this.gain ? min : this.gain + (min - this.gain) * this.release;
+      this.sum += this.gain - this.box[pos];
+      this.box[pos] = this.gain;
+      const gain = this.sum / n;
+      this.meter = Math.min(this.meter, gain);
+      out[0][i] = this.lowL[pos] * gain + this.highL[pos];
+      if (out[1]) out[1][i] = this.lowR[pos] * gain + this.highR[pos];
+      this.lowL[pos] = a.lo; this.lowR[pos] = b.lo;
+      this.highL[pos] = a.hi; this.highR[pos] = b.hi;
+      this.pos = (pos + 1) % n;
+    }
+    if (++this.blocks % METER_BLOCKS === 0) {
+      this.port.postMessage({ red: -20 * Math.log10(Math.max(1e-10, this.meter)) });
+      this.meter = 1;
+      if (this.blocks >= 2048) {
+        this.sum = this.blocks = 0;
+        for (let k = 0; k < n; k++) this.sum += this.box[k];
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('voice-leveler', VoiceLeveler);
+registerProcessor('bass-guard', BassGuard);

@@ -20,6 +20,7 @@ const RUNTIME = [
   'movie-sound-link.js',
   'offscreen.html',
   'offscreen.js',
+  'filter-modes.js',
   'pitch-shifter.worklet.js',
   'dynamics.worklet.js',
   'popup.html',

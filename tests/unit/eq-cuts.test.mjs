@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../../popup.js', import.meta.url), 'utf8');
-const model = source.slice(source.indexOf('const EqCuts ='), source.indexOf('// ---------- End band cut model'));
+const model = readFileSync(new URL('../../filter-modes.js', import.meta.url), 'utf8') + source.slice(source.indexOf('const EqCuts ='), source.indexOf('// ---------- End band cut model'));
 const cuts = vm.runInNewContext(`${model}\nEqCuts`);
 const near = (actual, expected, tolerance = 1e-7) =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} != ${expected} ± ${tolerance}`);
@@ -108,7 +108,7 @@ test('cut model: Sol bass-plus-texture mixture cannot understate the full-band l
   ];
   const p = { bass: 56, hpf: 20, mid: 0, high: 0, gain: 2.5, autoBalance: false, stageBypass: {} };
   for (const mixture of mixtures) {
-    // Shipped frames omit sampleRate, including in the 96 kHz reproduction.
+    // These archived measurements predate sampleRate in spectrum frames.
     const f = frame();
     f.input.fill(-120);
     cuts.points.mid.forEach((i, j) => { f.input[i] = mixture.input[j]; f.output[i] = mixture.output[j]; });
@@ -211,4 +211,26 @@ test('cut model: tick lands at slider value minus cut, clamped to both ends', ()
   near(cuts.position(5, 20, 0, 56), 0);
   near(cuts.position(-24, 20, -24, 24), 0);
   near(cuts.position(70, 0, 0, 56), 1);
+});
+
+test('filter modes: shelf midpoints, less 200 Hz lift, fourth-order HPF and bypass at every rate', () => {
+  for (const rate of [44100, 48000, 96000]) {
+    const boost = { ...flat, bass: 24 };
+    near(cuts.askedDb({ ...boost, bassShape: 'tight' }, 100, rate), 12);
+    near(cuts.askedDb({ ...boost, bassShape: 'deep' }, 80, rate), 12);
+    for (const bassShape of ['tight', 'deep']) {
+      const p = { ...boost, bassShape };
+      assert.ok(cuts.askedDb(p, 200, rate) < cuts.askedDb(boost, 200, rate) - 2);
+      near(cuts.askedDb({ ...p, stageBypass: { bass: true, hpf: true } }, 100, rate), 0);
+    }
+    const steep = { hpf: 100, hpfSlope: 24 };
+    near(cuts.askedDb(steep, 100, rate), -3.01029995664);
+    near(cuts.askedDb(steep, 50, rate), -24.1, 0.05);
+    near(cuts.askedDb({ ...steep, stageBypass: { hpf: true } }, 50, rate), 0);
+  }
+});
+
+test('the Guard meter is a low-band cut, never a floor on voices or treble', () => {
+  const f = { ...frame(0), dyn: { modes: { leveler: 'full', bassGuard: true }, leveler: 22, limiter: 1 } };
+  near(cuts.measure(f, { ...flat, autoBalance: true }, true, false).mid, 1);
 });

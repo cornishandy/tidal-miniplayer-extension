@@ -21,7 +21,7 @@
 // buffers, read in Chromium's source) and the real device's own latency (not measurable silently).
 //
 // Usage: node browser/av-sync-check.mjs <scratchBuildDir> [--label name] [--plan matrix|starts|stall|smoke]
-//        [--modes music,movie] [--chains default,leveler-off,lookahead] [--rates 1,1.25,1.5,2]
+//        [--modes music,movie] [--chains default,leveler-off,lookahead,guard] [--rates 1,1.25,1.5,2]
 //        [--sessions 2] [--film-seconds 16] [--stall-ms 60] [--raw]
 // Plans: matrix = every mode x chain x rate per capture start; starts = one short 1x cell per capture start (how much
 // the delay differs from start to start); stall = the delay before and after the audio thread is held up once.
@@ -289,7 +289,7 @@ const STATE = `(() => { const s = audioCtx && audioCtx.playoutStats, tr = curren
   return { rate: audioCtx && audioCtx.sampleRate, base: audioCtx && audioCtx.baseLatency, outLat: audioCtx && audioCtx.outputLatency, movie: currentMovieMode, capturing: isCapturing,
     ctxState: audioCtx && audioCtx.state, now: performance.now(), currentTime: audioCtx && audioCtx.currentTime, outputTimestamp: o && { contextTime: o.contextTime, performanceTime: o.performanceTime },
     track: tr ? tr.getSettings() : null, dynamics: currentDynamics, levelerOff: bypassState().comp, semitones: currentParams.semitones, bypass: currentParams.bypass,
-    gains: autoBalanceWetGain ? { levelerWet: autoBalanceWetGain.gain.value, levelerDry: autoBalanceBypassGain.gain.value, limiterFast: limiterFastGain.gain.value, lookahead: lookaheadGain.gain.value, pitchWet: pitchWetGain.gain.value, dsp: dspPathGain.gain.value } : null,
+    gains: autoBalanceWetGain ? { guardWet: typeof guard !== 'undefined' ? guard?.wet.gain.value : 0, levelerWet: autoBalanceWetGain.gain.value, levelerDry: autoBalanceBypassGain.gain.value, limiterFast: limiterFastGain.gain.value, lookahead: lookaheadGain.gain.value, pitchWet: pitchWetGain.gain.value, dsp: dspPathGain.gain.value } : null,
     stats: s ? { events: s.fallbackFramesEvents, fallbackMs: s.fallbackFramesDuration, totalMs: s.totalFramesDuration, avgLatMs: s.averageLatency, minLatMs: s.minimumLatency, maxLatMs: s.maximumLatency } : null,
     hello: window.__avs ? window.__avs.hello : null }; })()`;
 const READ = `(() => { const S = window.__avs; return { origin: performance.timeOrigin, events: S.events, quanta: S.quanta, ts: S.ts }; })()`;
@@ -366,10 +366,10 @@ try {
   const NONE = { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false };
   const setChain = async (chain) => {
     await write({ type: 'EDIT_PARAMS', params: { autoBalance: chain !== 'leveler-off', semitones: 0, bypass: false, stageBypass: NONE } });
-    await write({ type: 'EDIT_DYNAMICS', dynamics: { leveler: 'full', match: false, limiter: chain === 'lookahead' ? 'lookahead' : 'fast', ceiling: 'clean' } });
+    await write({ type: 'EDIT_DYNAMICS', dynamics: { bassGuard: chain === 'guard', leveler: 'full', match: false, limiter: chain === 'lookahead' ? 'lookahead' : 'fast', ceiling: 'clean' } });
     await sleep(400);
     const st = (await evalOffscreen(STATE)).value;
-    const ok = st.levelerOff === (chain === 'leveler-off') && st.dynamics.limiter === (chain === 'lookahead' ? 'lookahead' : 'fast') && st.gains.dsp === 1;
+    const ok = (chain !== 'guard' || st.gains.guardWet > 0.99) && st.levelerOff === (chain === 'leveler-off') && st.dynamics.limiter === (chain === 'lookahead' ? 'lookahead' : 'fast') && st.gains.dsp === 1;
     if (!ok) throw new Error(`chain ${chain} not applied: ` + JSON.stringify(st));
     return st;
   };

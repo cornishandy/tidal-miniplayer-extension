@@ -256,7 +256,7 @@ This supersedes D-01's "engine settings, not preset fields" for presets saved or
 
 ### Films (2026-12-25): fixes without a design change (1.5.14)
 
-You asked for technical improvements, above all for keeping films in sync above 1x, and for more filter types and cleaner heavy bass as added options. The fixes below change no layout, no wording you see and no sample of the audio path. The sound options, their place on the screen, the Movie status line and the shorter in-page route wait for your answers and are recorded here once you give them.
+You asked for technical improvements, above all for keeping films in sync above 1x, and for more filter types and cleaner heavy bass as added options. The fixes below change no layout, no wording you see and no sample of the audio path. The separate sound choices are recorded below.
 
 | ID | Where | What was wrong | Now | Evidence |
 |---|---|---|---|---|
@@ -265,3 +265,10 @@ You asked for technical improvements, above all for keeping films in sync above 
 | F-03 | Engine | An audio output that stopped by itself left the EQ on and silent | Rebuilt on the same capture, three tries, then off with the usual message | `film-tabs.mjs` output (back in about 1.1 s); unit `movie-mode` |
 | F-04 | Page script | Walked the whole page on every change, on every open tab | Watches only the tab the EQ is on, at most four looks a second | `film-tabs.mjs` busy |
 | F-05 | Keyboard, screen readers | Focus was lost after Previous / Next preset; the Movie button did not say it was automatic | Focus stays; the button is announced as automatic or manual | `film-tabs.mjs` keyboard; unit `seek-feedback` |
+
+### Filter choices (2026-12-25, 1.5.15)
+
+- **F-06.** Approved layout A. The HPF and bass names are native menus. The existing tags still toggle stages, the red cut caption stays in place and the popup remains under 600 px. A smaller arrow fits Slow release and Bass guard in the Leveler menu.
+- **F-07.** Approved all three additions as opt-ins. Tight Bass uses two 100 Hz shelves at half gain, Deep Bass one at 80 Hz. Steep HPF uses a fourth-order Butterworth pair. The chart and measured cuts use the same settings as the engine. Factory and older EQ values load the original filters. No preset migration.
+- **F-08.** Bass guard is a fourth Leveler choice. Its separate flag keeps the old Leveler vocabulary valid for the Movie Sound link. Older receivers can use the original Full band and shelves. Save and Update capture the choice. Existing EQ-only presets still leave switches alone.
+- **F-09.** Keep tab capture for streaming sites. The faster in-page prototype is unverified on those services, could silence playback and requires reloading to detach. No new permissions, automatic service-specific processing or estimated live delay readout.

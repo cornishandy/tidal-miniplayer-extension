@@ -55,12 +55,16 @@ function toneWav({ seconds = 60, rate = 48000, freqs = [60, 1000, 8000], amp = 0
   }
   return buf;
 }
-const WAV = toneWav();
+const defaultTone = toneWav();
+// A single 1 kHz tone excites just one MID span at 48 kHz. The cut meter
+// needs two. Supply a second independent span only for that test.
+const cutTone = toneWav({ seconds: 30, freqs: [60, 1000, 1130, 8000] });
 
 const hanging = [];
 const serve = (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/tone.wav') {
+    const WAV = url.searchParams.has('cuts') ? cutTone : defaultTone;
     // Range support is required for the media element to be seekable.
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range || '');
     if (m) {
@@ -652,6 +656,9 @@ try {
       lift60 !== null && lift60 > 6 && Math.abs(lift1k) < 2 ? 'PASS' : 'FAIL', { flat, boosted, lift60: lift60?.toFixed(1), lift1k: lift1k?.toFixed(1) }, 'objective-audio');
 
     // ---- W-LIVE-SPECTRUM: the screen's live strip shows the real audio: tone peaks on the input, the bass lift on the output ----
+    // The synthetic player was the last tab opened. A hidden popup can receive
+    // spectrum data but no animation frames, so test the strip as a visible UI.
+    await popup.bringToFront();
     await sleep(1800); // the popup notices capture via its 1 s poll, then frames flow at ~15 fps
     const live = await popup.evaluate(async () => {
       const f0 = physics.frames;
@@ -1471,6 +1478,11 @@ try {
     // ---- W-EQ-CUT (R-29): the shipped display reads the existing synthetic spectra.
     // No new audio source, output path, browser or profile; keep the harness's silent flags.
     // Keep these extra steps after the timed audio checks so fixture loop seams do not move into their measurements.
+    await media.evaluate(() => {
+      const a = document.getElementById('a');
+      a.src = '/tone.wav?cuts';
+      return a.play();
+    });
     const cutSaved = await sendFrom(popup, { type: 'READ_PRESET_STATE' });
     await setDyn(DEFAULT_DYN);
     await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
@@ -2417,10 +2429,31 @@ try {
   record('W-JUMP-NARROW-ELEMENT', 'Same without any media-session handler, the element in a closed shadow root: +30 moves the element that played',
     narrowElement.fwd > 28 && narrowElement.fwd < 33 && /\d:\d\d \/ 1:00/.test(narrowElement.meta) && narrowElement.errs.length === 0 && narrowElement.ppErrors.length === 0 ? 'PASS' : 'FAIL', narrowElement);
 
+  // Test the hold *before* Next confirms. The instant fixture often confirms
+  // inside 150 ms, when R-30 already allows a deliberate jump on the new track.
+  async function jumpWhileChanging(pp, first) {
+    return pp.evaluate(async (first) => {
+      const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      chrome.runtime.sendMessage = (msg, cb) => {
+        if (msg.command?.type !== 'NEXT_TRACK') return send(msg, cb);
+        return send(msg, reply => gate.then(() => cb(reply)));
+      };
+      try {
+        document.querySelector(first).click();
+        await new Promise(resolve => setTimeout(resolve, 150));
+        document.querySelector('#player-btn-fwd30').click();
+      } finally {
+        chrome.runtime.sendMessage = send;
+        release();
+      }
+    }, first);
+  }
   const atEnd = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
     await settle(pg, 45);
     const before = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ...window.clicks }));
-    await pp.click('#player-btn-fwd30'); await sleep(150); await pp.click('#player-btn-fwd30'); // a quick second click
+    await jumpWhileChanging(pp, '#player-btn-fwd30');
     await sleep(1200);
     const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
     await sleep(1500);
@@ -2461,7 +2494,7 @@ try {
   // moving the playback during the check (the user in Tidal itself) wins; Next on the screen also holds jumps. ----
   const nextThenJump = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
     await settle(pg, 45);
-    await pp.click('#player-btn-next'); await sleep(150); await pp.click('#player-btn-fwd30');
+    await jumpWhileChanging(pp, '#player-btn-next');
     await sleep(1500);
     const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
     return { next: after.next, seek: after.seek, title: after.title, t: +after.t.toFixed(2), errs, ppErrors };
@@ -2781,6 +2814,9 @@ try {
     });
     await feedbackCase('closed target tab', '', async (pg, pp) => {
       await feedbackSet(pg, pp, 5);
+      // Exercise the gap between tab closure and the next 1 s poll. After that poll
+      // the missing-tab header already owns the error and no command is sent.
+      await pp.evaluate(() => clearInterval(trackPollInterval));
       await pg.close();
       await pp.click('#player-btn-fwd30');
       await feedbackDone(pp);
@@ -2927,14 +2963,15 @@ try {
           audioEl.currentTime = 0;
         };
       });
-      const started = Date.now();
       await pp.click('#player-btn-next');
       const next = await feedbackDone(pp);
       assert.equal(next.response.status, 'confirmed');
       assert.equal(next.response.title, 'Synthetic Tone');
+      // The old 3 s hold must actually be gone, even on a slow test host where
+      // the next automation click could arrive after that deadline.
+      assert.equal(await pp.evaluate(() => leavingTrack), null);
       await pp.click('#player-btn-fwd30');
       const jump = await feedbackDone(pp, 2);
-      assert.ok(Date.now() - started < 3000, 'the jump completed within the old hold');
       assert.equal(jump.command.type, 'SEEK_AUDIO');
       assert.equal(jump.response.status, 'confirmed');
       assert.equal(await feedbackHint(pp), '');

@@ -217,9 +217,7 @@
     const btn = getNextButton();
     const disabled = !!btn && (btn.disabled || btn.getAttribute('aria-disabled') === 'true');
     const course = startCourse();
-    const advanced = (now) => now.title !== course.title || now.artist !== course.artist
-      || (course.trackUrl && now.trackUrl && now.trackUrl !== course.trackUrl)
-      || (course.mediaSrc && now.mediaSrc && now.mediaSrc !== course.mediaSrc)
+    const advanced = (now) => trackChanged(course, now)
       || now.currentTime < Math.min(3, course.from); // an observed restart, even near the start
     let route = false;
     if (btn && !disabled) { btn.click(); route = 'button'; }
@@ -247,6 +245,12 @@
   // whether `done` has happened. It stops early, leaving everything as it is, when a newer command came in,
   // the track changed, or the time left its old course without reaching the goal (someone else moved it,
   // for instance in Tidal itself). Only 'timeout' means the request demonstrably did nothing.
+  function trackChanged(course, now) {
+    return now.title !== course.title || now.artist !== course.artist
+      || (course.trackUrl && now.trackUrl && now.trackUrl !== course.trackUrl)
+      || (course.mediaSrc && now.mediaSrc && now.mediaSrc !== course.mediaSrc);
+  }
+
   function startCourse() {
     const now = getTrackInfo();
     return { from: now.currentTime || 0, playing: !!now.isPlaying, title: now.title, artist: now.artist, rate: now.playbackRate || 1,
@@ -259,7 +263,7 @@
       if (course.seq !== transportSeq) return 'stale';
       const now = read();
       if (done(now)) return 'done';
-      if (now.title !== course.title) return 'stale';
+      if (trackChanged(course, now)) return 'stale';
       const expected = course.from + (course.playing ? course.rate * (performance.now() - course.t0) / 1000 : 0);
       if (Math.abs(now.currentTime - expected) > 3) return 'moved';
     }
@@ -312,7 +316,7 @@
     const reachable = media && isFinite(media.duration) && media.duration > 0;
     const duration = reachable ? media.duration : getTrackInfo().duration;
     if (duration > 0) targetSecs = Math.max(0, Math.min(duration, targetSecs));
-    const goal = seekGoal = { target: targetSecs };
+    const goal = seekGoal = { target: targetSecs, course, media };
     try {
       return await seekByRoutes(targetSecs, course, media, reachable);
     } finally {
@@ -328,7 +332,7 @@
       // A successful seek can resume playing before the first sample; allow only time since this route.
       const played = course.playing ? course.rate * (performance.now() - drivenAt) / 1000 : 0;
       const tolerance = Math.min(3, Math.max(0.05, distance / 2));
-      return now.title === course.title && now.currentTime > targetSecs - tolerance
+      return !trackChanged(course, now) && now.currentTime > targetSecs - tolerance
         && now.currentTime < targetSecs + played + tolerance
         && (course.from - targetSecs < 1 || now.currentTime < course.from)
         && Math.abs(now.currentTime - expected) >= Math.min(0.5, distance / 2);
@@ -370,6 +374,7 @@
     const info = getTrackInfo();
     const duration = reachable ? media.duration : info.duration;
     const now = (reachable ? media.currentTime : info.currentTime) || 0;
+    if (seekGoal && (seekGoal.media !== media || trackChanged(seekGoal.course, info))) seekGoal = null;
     const from = seekGoal && Math.abs(now - seekGoal.target) > 3 ? seekGoal.target : now;
     return Math.max(0, Math.min(duration > 0 ? duration - 0.25 : Infinity, from + delta));
   }

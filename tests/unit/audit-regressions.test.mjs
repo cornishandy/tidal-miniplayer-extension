@@ -34,7 +34,7 @@ function loadPhysics() {
   const doc = { body: { classList: ['theme-cyan'] }, defaultView: { devicePixelRatio: 1 } };
   const sandbox = { console, Math, Number, Object, Array, requestAnimationFrame() { return 0; }, cancelAnimationFrame() {}, document: doc, window: {} };
   vm.createContext(sandbox);
-  vm.runInContext(read('physics-view.js') + '\nglobalThis.PhysicsView = PhysicsView;', sandbox, { filename: 'physics-view.js' });
+  vm.runInContext(read('filter-modes.js') + '\n' + read('physics-view.js') + '\nglobalThis.PhysicsView = PhysicsView;', sandbox, { filename: 'physics-view.js' });
   const view = new sandbox.PhysicsView({ liveCanvas: canvas(), bodeCanvas: canvas(), readoutEl: readout, doc });
   return {
     view,
@@ -111,4 +111,22 @@ test('PHYS-02: the settings curve is the exact Web Audio response, and +56 dB is
   // Ordinary settings keep the old +/-24 dB scale and no label.
   phys.clear(); phys.view.updateState({ ...base, bass: 14, mid: 6, high: -6 }, true);
   assert.ok(!phys.texts.some((t) => /^\+\d+ dB$/.test(t)));
+});
+
+test('the response curve follows live device rate changes without redrawing on every spectrum frame', () => {
+  const plot = loadPhysics();
+  plot.view.updateState({ hpf: 75, hpfSlope: 24, bass: 18, bassShape: 'tight', high: 12 }, true);
+  const send = sampleRate => plot.view.setFrame({ input: [], output: [], sampleRate });
+  plot.clear();
+  send(96000);
+  assert.equal(plot.view.sampleRate, 96000);
+  const at96 = plot.curveYs();
+  assert.ok(at96.length > 100);
+  plot.clear();
+  send(96000);
+  send(undefined);
+  assert.equal(plot.curveYs().length, 0);
+  send(48000);
+  assert.equal(plot.view.sampleRate, 48000);
+  assert.notDeepEqual(plot.curveYs(), at96);
 });
