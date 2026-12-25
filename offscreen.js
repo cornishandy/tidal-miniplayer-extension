@@ -32,6 +32,47 @@ function makeAudioContext(movieMode) {
   return ctx;
 }
 
+// Start a context, but not for ever: with a failed output device resume() can stay unanswered, and every later start, stop
+// and switch would wait behind it (1.5.14).
+const RESUME_LIMIT_MS = 5000;
+function resumeContext(ctx) {
+  let timer = null;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The audio output did not start')), RESUME_LIMIT_MS);
+  });
+  return Promise.race([ctx.resume(), late]).finally(() => clearTimeout(timer));
+}
+
+// A failed output device suspends the context by itself (Chrome reports an error, then 'suspended'). Nothing noticed: a
+// captured tab has no sound of its own, so there was none at all while the EQ showed ON (1.5.14). Now a fresh graph is built
+// on the same stream, exactly as a Movie switch does it. After three tries in a row the capture ends instead, which gives
+// the tab its own sound back and shows the EQ as off everywhere. 'interrupted' is left alone: Chrome ends that by itself.
+const REVIVE_WAIT_MS = 1000;
+const REVIVE_TRIES = 3;
+const REVIVED_WELL_MS = 10000; // running this long after a try, the next failure counts from one again
+let reviveTimer = null, reviveTries = 0, revivedAt = 0;
+const engineStalled = () => isCapturing && !!audioCtx && audioCtx.state === 'suspended';
+
+function watchContext(ctx) {
+  ctx.onstatechange = ctx.onerror = () => { if (ctx === audioCtx && engineStalled() && !reviveTimer) reviveLater(); };
+}
+
+function reviveLater() {
+  if (Date.now() - revivedAt > REVIVED_WELL_MS) reviveTries = 0;
+  if (++reviveTries > REVIVE_TRIES) {
+    stopCapture();
+    chrome.runtime.sendMessage({ type: 'CAPTURE_ENDED' }).catch(() => {});
+    return;
+  }
+  const mine = reviveTimer = setTimeout(async () => {
+    if (engineStalled()) await setMovieMode(currentMovieMode).catch(() => {}); // the same mode again: a stalled graph is rebuilt
+    revivedAt = Date.now();
+    if (reviveTimer !== mine) return; // stopped or started anew meanwhile
+    reviveTimer = null;
+    if (engineStalled()) reviveLater();
+  }, REVIVE_WAIT_MS);
+}
+
 function latencyFields(extra) {
   return Object.assign({
     movieMode: currentMovieMode,
@@ -372,7 +413,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
   const abortCtx = () => { try { ctx.close().catch(() => {}); } catch (_) {} };
   const stale = () => gen !== captureGen || currentStream !== stream;
   try {
-    if (ctx.state === 'suspended') await ctx.resume();
+    if (ctx.state === 'suspended') await resumeContext(ctx);
     if (stale()) { abortCtx(); return { stale: true }; }
 
     const sourceNodeLocal = ctx.createMediaStreamSource(stream);
@@ -632,6 +673,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
 
 function installGraph(g) {
   audioCtx = g.audioCtx;
+  watchContext(audioCtx);
   sourceNode = g.sourceNode;
   pitchNode = g.pitchNode;
   pitchError = g.pitchError;
@@ -715,7 +757,7 @@ async function setMovieModeBody(requestedMode, myGen) {
     return latencyFields({ success: false, error: g.error || 'Could not build audio graph' });
   }
   if (g.audioCtx.state !== 'running') {
-    try { await g.audioCtx.resume(); }
+    try { await resumeContext(g.audioCtx); }
     catch (err) {
       if (g.abortCtx) g.abortCtx();
       return latencyFields({ success: false, error: err.message });
@@ -755,6 +797,8 @@ function cleanupCaptureState() {
   }
   clearTimeout(pitchHoldTimer);
   pitchHoldTimer = null;
+  clearTimeout(reviveTimer);
+  reviveTimer = null;
   if (currentStream) {
     currentStream.getTracks().forEach(track => track.stop());
     currentStream = null;

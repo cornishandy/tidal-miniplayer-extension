@@ -616,3 +616,132 @@ test('meters (1.5.13): the figure shows the held value the bar shows, falling wi
   assert.equal(meters.limiter.val.textContent, '−2.0 dB');
   assert.equal(meters.match.val.textContent, '+1.5 dB');
 });
+
+// ---------- 1.5.14: films that play faster than 1x ----------
+
+// A reachable film: its clock runs at `rate`; `refuse` ignores every move.
+function film(p, { at = 5, rate = 2, duration = 600, refuse = false } = {}) {
+  let base = at, since = p.time.now();
+  const media = { duration, playbackRate: rate, paused: false, ended: false, muted: false, volume: 1, currentSrc: 'blob:film', moves: [],
+    get currentTime() { return base + rate * (p.time.now() - since) / 1000; },
+    set currentTime(v) { this.moves.push(v); if (!refuse) { base = v; since = p.time.now(); } } };
+  p.state.isPlaying = true;
+  p.state.duration = duration;
+  p.ctx.document.querySelector = () => media;
+  p.ctx.getTrackInfo = () => ({ ...p.state, currentTime: media.currentTime, playbackRate: rate });
+  return media;
+}
+const near = (a, b, tol, why) => assert.ok(Math.abs(a - b) <= tol, `${why || ''} ${a} is not within ${tol} of ${b}`);
+
+test('jump (1.5.14): the page steps from where the film is now, not from where the screen last saw it', async () => {
+  for (const rate of [1, 1.5, 2, 3]) {
+    const p = transport({ media: true, tidal: false });
+    const media = film(p, { at: 100, rate });
+    await p.time.advance(950); // the screen's last look was at 100 s; the film has moved on since
+    const live = media.currentTime;
+    const result = p.run('seekAudio(jumpTarget(30))');
+    near(media.currentTime, live + 30, 0.001, `${rate}x`);
+    await p.time.advance(400);
+    assert.equal((await result).status, 'confirmed', `${rate}x`);
+    const back = p.run('seekAudio(jumpTarget(-15))');
+    near(media.currentTime, live + 30 + rate * 0.4 - 15, 0.001, `${rate}x back`);
+    await p.time.advance(400);
+    assert.equal((await back).status, 'confirmed', `${rate}x back`);
+  }
+});
+
+test('jump (1.5.14): quick taps add up, whether the first has landed or is still on its way', async () => {
+  // Landed at once (a reachable film): the second tap steps from the live position.
+  const p = transport({ media: true, tidal: false });
+  const media = film(p, { at: 100, rate: 2 });
+  p.run('seekAudio(jumpTarget(30))');
+  await p.time.advance(150);
+  p.run('transportSeq++; seekAudio(jumpTarget(30))');
+  near(media.currentTime, 160.3, 0.001);
+  // Still on its way (Tidal's bar answers late): it steps from the first one's goal.
+  const q = transport({ routes: { bar: (s, t) => { q.time.setTimeout(() => { s.currentTime = t; }, 300); return true; } } });
+  q.state.duration = 600;
+  const first = q.run('seekAudio(jumpTarget(30))');
+  await q.time.advance(100);
+  q.run('transportSeq++; seekAudio(jumpTarget(30))');
+  await q.time.advance(1500);
+  assert.equal((await first).status, 'cancelled');
+  assert.equal(q.state.currentTime, 65);
+  // Over: the next one starts from what is there, not from an old goal.
+  q.state.currentTime = 200;
+  assert.equal(q.run('jumpTarget(30)'), 230);
+});
+
+test('jump (1.5.14): near either end it stays inside the film', () => {
+  const p = transport({ media: true, tidal: false });
+  const media = film(p, { at: 590, rate: 2, duration: 600 });
+  assert.equal(p.run('jumpTarget(30)'), 599.75, 'just before the end, so it plays out');
+  media.currentTime = 4;
+  assert.equal(p.run('jumpTarget(-15)'), 0);
+});
+
+test('jump (1.5.14): a refused jump at 4x is explained, not taken for the user moving the film', async () => {
+  const p = transport({ media: true, tidal: false });
+  film(p, { at: 100, rate: 4, refuse: true });
+  const result = p.run('seekAudio(jumpTarget(30))');
+  await p.time.advance(3000);
+  assert.equal((await result).status, 'exhausted');
+  assert.equal((await result).reason, 'seek');
+});
+
+test('jump (1.5.14): a player inside an open shadow root takes Play and the jumps', async () => {
+  const p = transport({ media: true, tidal: false });
+  const media = film(p, { at: 100, rate: 1 });
+  const host = { shadowRoot: { querySelectorAll: (sel) => (sel === '*' ? [] : [media]) } };
+  p.ctx.document.querySelector = () => null;
+  p.ctx.document.querySelectorAll = (sel) => (sel === '*' ? [{}, host] : []);
+  assert.equal(p.run('pickMedia()'), media);
+  p.ctx.isTidal = true; // Tidal has none: no walk through its page every second
+  assert.equal(p.run('pickMedia()'), null);
+});
+
+test('screen (1.5.14): a jump carries the button that was pressed as well as the expected position', () => {
+  const p = screen();
+  p.run('handleJump(30)');
+  assert.deepEqual({ ...p.calls[0].m.command }, { type: 'SEEK_AUDIO', time: 35, delta: 30 });
+  p.run('handleJump(-15)');
+  assert.deepEqual({ ...p.calls[1].m.command }, { type: 'SEEK_AUDIO', time: 20, delta: -15 });
+});
+
+test('screen (1.5.14): the keyboard stays on its control through a preset change', () => {
+  const doc = { body: { name: 'body' }, activeElement: null };
+  const control = (name) => {
+    let off = false;
+    return { name, offsetParent: {}, get disabled() { return off; },
+      set disabled(v) { off = v; if (v && doc.activeElement === this) doc.activeElement = doc.body; }, // what Chrome does
+      focus() { doc.activeElement = this; } };
+  };
+  const next = control('next'), update = control('update'), menu = control('menu');
+  const ctx = vm.createContext({ document: doc, presetOpsInFlight: 0, authoritativePresetPaint: true, presetSelect: menu,
+    presetEditControls: () => [next, update, menu, null] });
+  vm.runInContext(between(popup, 'let keyboardWasOn', '// A closed message port'), ctx);
+  const run = (s) => vm.runInContext(s, ctx);
+  next.focus();
+  run('lockPresetOps(); lockPresetOps()');
+  assert.equal(doc.activeElement, doc.body);
+  run('unlockPresetOps()');
+  assert.equal(doc.activeElement, doc.body, 'one is still running');
+  run('unlockPresetOps()');
+  assert.equal(doc.activeElement, next);
+  // Update disappears once it has saved: the preset menu takes over.
+  update.focus();
+  run('lockPresetOps()');
+  update.offsetParent = null;
+  run('unlockPresetOps()');
+  assert.equal(doc.activeElement, menu);
+  // The user has gone elsewhere, or was never on one of these: nothing is taken from them.
+  const elsewhere = control('elsewhere');
+  next.focus();
+  run('lockPresetOps()');
+  elsewhere.focus();
+  run('unlockPresetOps()');
+  assert.equal(doc.activeElement, elsewhere);
+  doc.activeElement = doc.body;
+  run('lockPresetOps(); unlockPresetOps()');
+  assert.equal(doc.activeElement, doc.body);
+});

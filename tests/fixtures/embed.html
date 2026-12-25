@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Synthetic Film Site</title></head>
+<body style="margin:0;background:#222">
+  <!-- Test-only page for tests/browser/film-tabs.mjs: a site that shows its film through an embedded player, as many do.
+       ?src=<url of the inner page>  &ad=1 a small frame beside it  &music=1 a tone in the page itself -->
+  <div id="bar" style="height:4px;background:#0af;width:0"></div>
+  <script>
+    const q = new URLSearchParams(location.search);
+    const frame = (src, w, h, id) => {
+      const f = document.createElement('iframe');
+      f.src = src; f.width = w; f.height = h; f.id = id; f.allow = 'autoplay; fullscreen'; f.style.border = 0;
+      document.body.append(f);
+    };
+    if (q.get('ad')) frame('about:blank', 300, 250, 'ad');
+    if (q.get('src')) frame(q.get('src'), 800, 450, 'player');
+    if (q.get('music')) { const a = new Audio('/tone.wav'); a.id = 'music'; a.loop = true; document.body.append(a); a.play(); }
+  </script>
+</body></html>

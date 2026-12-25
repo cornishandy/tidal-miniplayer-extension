@@ -160,9 +160,16 @@ function FACTORY_PRESET_VALUES(background) {
 
 test('every test browser stays isolated and silent: host blocking, no proxy and no audio output outside comments', () => {
   const code = (f) => readFileSync(join(root, f), 'utf8').split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
-  for (const f of ['tests/browser/run.mjs', 'tests/browser/glitch-check.mjs', 'tools/panelshot.mjs']) {
+  const harness = ['run', 'glitch-check', 'movie-sound-link', 'av-sync-check', 'film-tabs'].map((n) => `tests/browser/${n}.mjs`);
+  for (const f of [...harness, 'tools/panelshot.mjs']) {
     const src = code(f);
-    for (const flag of ['--host-resolver-rules=MAP', '--no-proxy-server', '--disable-audio-output', '--mute-audio']) assert.ok(src.includes(flag), `${f} lacks ${flag}`);
+    for (const flag of ['--host-resolver-rules=MAP', '--no-proxy-server', '--disable-audio-output']) assert.ok(src.includes(flag), `${f} lacks ${flag}`);
+  }
+  // The flag is also read back from the running browser before anything plays (1.5.14): Playwright drops every flag named
+  // in ignoreDefaultArgs, the caller's own copy included, which is how --mute-audio had been missing all along.
+  for (const f of harness) {
+    const src = code(f);
+    assert.ok(src.indexOf('assertSilent(') > src.indexOf('launchPersistentContext('), `${f} does not check that its browser is silent`);
   }
   assert.ok(code('tools/diagramshot.mjs').includes('--no-proxy-server'));
 });
@@ -200,4 +207,16 @@ test('EQ ranges (1.5.9, E-03): Bass 0..56 and Mid/High -24..24 in 0.5 dB steps, 
     assert.ok(m, 'CHROME_PARAM_RANGES not found in movie-sound/bridge/bridge.js');
     assert.deepEqual(m.slice(1).map(Number), [56, -24, 24, -24, 24], 'Movie Sound accepts a different range');
   }
+});
+
+test('silence proof (1.5.14): only a browser that really carries --disable-audio-output counts as silent', async () => {
+  const { audioProcesses, silenceProblem } = await import('../browser/silent.mjs');
+  const main = (flags) => `  101 /x/Google Chrome for Testing --user-data-dir=/tmp/tme-1 ${flags}`;
+  const audio = (flags) => `  102 /x/Helper --type=utility --utility-sub-type=audio.mojom.AudioService --user-data-dir=/tmp/tme-1 ${flags}`;
+  const problem = (...lines) => silenceProblem(audioProcesses('/tmp/tme-1', lines.join('\n')));
+  assert.equal(problem(main('--disable-audio-output --headless')), null);
+  assert.equal(problem(main('--headless --disable-audio-output'), audio('--disable-audio-output')), null);
+  assert.match(problem(main('--mute-audio')), /missing/, '--mute-audio alone is not enough');
+  assert.match(problem(main('--disable-audio-output'), audio('--mute-audio')), /missing/, 'the audio process counts too');
+  assert.match(problem('  9 /x/Google Chrome --user-data-dir=/home/other --disable-audio-output'), /not found/, 'another browser proves nothing');
 });

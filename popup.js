@@ -702,8 +702,10 @@ function handleJump(deltaSecs) {
     confirmedPlayerCommand({ type: 'NEXT_TRACK', orEnd: true });
     return;
   }
+  // `time` is where that leads as far as this screen knows; the page works it out again from `delta` and its own clock,
+  // which at 2x is up to 2 s further on than the last look (1.5.14).
   const newTime = Math.max(0, Math.min(dur, cur + deltaSecs));
-  confirmedPlayerCommand({ type: 'SEEK_AUDIO', time: newTime });
+  confirmedPlayerCommand({ type: 'SEEK_AUDIO', time: newTime, delta: deltaSecs });
 }
 
 function handleFav() {
@@ -760,6 +762,7 @@ function syncMoviePresentation() {
     const auto = currentMovieOverride == null;
     btnMovieMode.className = 'movie-badge ' + (manualOff ? 'manual-off' : (on ? 'on' : 'off'));
     btnMovieMode.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btnMovieMode.setAttribute('aria-label', auto ? 'Movie mode, automatic' : 'Movie mode, manual');
     btnMovieMode.textContent = manualOff ? 'MOVIE · OFF' : (auto ? (on ? 'MOVIE · AUTO' : 'MOVIE') : (on ? 'MOVIE · ON' : 'MOVIE · OFF'));
   }
 
@@ -1160,16 +1163,25 @@ function presetEditControls() {
     ...document.querySelectorAll('button.band-tag')];
 }
 
+// Disabling the control the keyboard is on drops it to the page, so stepping through presets with Enter stopped after one
+// (1.5.14). It goes back when the controls do, unless the user has moved on.
+let keyboardWasOn = null;
 function lockPresetOps() {
+  const controls = presetEditControls();
+  if (presetOpsInFlight === 0) keyboardWasOn = controls.includes(document.activeElement) ? document.activeElement : null;
   presetOpsInFlight += 1;
   authoritativePresetPaint = false;
-  for (const control of presetEditControls()) if (control) control.disabled = true;
+  for (const control of controls) if (control) control.disabled = true;
 }
 
 function unlockPresetOps() {
   presetOpsInFlight = Math.max(0, presetOpsInFlight - 1);
   if (presetOpsInFlight === 0) {
     for (const control of presetEditControls()) if (control) control.disabled = false;
+    const back = keyboardWasOn;
+    keyboardWasOn = null;
+    // A button that has gone meanwhile (Update after saving) hands over to the preset menu.
+    if (back && document.activeElement === document.body) (back.offsetParent ? back : presetSelect).focus({ preventScroll: true });
   }
 }
 

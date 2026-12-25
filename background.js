@@ -26,8 +26,11 @@ let movieState = {
   effective: false,     // what offscreen.js is currently running
   override: null,       // null = automatic, true = manual ON, false = manual OFF
   detected: false,      // stable auto-detected video state on capturedTabId
-  audioStreak: 0        // debounce counter for video -> audio transitions
+  audioSince: 0         // when the picture was first missed (ms), 0 while there is one; it must stay away for PICTURE_GONE_MS
 };
+// How long the picture must be gone before Movie mode lets go. In time, not in readings (1.5.14): title and status changes
+// each cause a reading, so two of them in one moment (a player swapping its <video> between episodes) used to be enough.
+const PICTURE_GONE_MS = 1400; // one look (they come every 1.5 s) must confirm the first
 let movieStateHydrated = false;
 let movieStateHydrating = null;
 let movieOpQueue = Promise.resolve();
@@ -62,7 +65,7 @@ async function ensureMovieState() {
             effective: !!s.effective,
             override: s.override === true ? true : s.override === false ? false : null,
             detected: !!s.detected,
-            audioStreak: s.audioStreak || 0
+            audioSince: s.audioSince || 0
           };
         }
       } finally {
@@ -76,7 +79,7 @@ async function ensureMovieState() {
 }
 
 function emptyMovieState() {
-  return { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
+  return { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioSince: 0 };
 }
 
 // A save started under an older capture generation must not land after Stop or a newer capture.
@@ -658,7 +661,7 @@ async function abandonCaptureStartup(tabId, sessionId) {
   const stillOurs = movieState.captureSessionId === sessionId || (movieState.captureSessionId === 0 && capturedTabId === tabId);
   if (stillOurs) {
     if (capturedTabId === tabId) capturedTabId = null;
-    movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
+    movieState = emptyMovieState();
     try { await saveMovieState(); } catch (_) {}
     stopMovieWatchTimer();
     try { await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false }); } catch (_) {}
@@ -694,6 +697,10 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
     }
 
     const sessionId = Date.now() + Math.floor(Math.random() * 1000);
+    // The look at the page runs while the engine's page opens (1.5.14). It may take 0.6 s instead of 0.25: a tab that
+    // answered late started its film on the music buffer and was switched, with a short gap, within the first second.
+    searchFramesAgain(tabId);
+    const looking = probeTabVideoState(tabId, 600);
     await ensureOffscreenDocument();
     if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during offscreen setup');
 
@@ -704,7 +711,7 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
     const params = stored.currentParams || presets[currentPreset] || DEFAULT_PRESETS['Punchy Bass & Clarity'];
     const dynamics = normaliseDynamics(stored.dynamics);
 
-    const vRes = await probeTabVideoState(tabId, 250);
+    const vRes = await looking;
     if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during probe');
 
     const effectiveOverride = (movieState.captureSessionId === 0 && movieState.override !== null) ? movieState.override : stagedOverride;
@@ -741,7 +748,7 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
       effective: response.movieMode,
       override: effectiveOverride,
       detected: initialDetected,
-      audioStreak: 0
+      audioSince: 0
     };
     await saveMovieState();
     if (myBgGen !== bgCaptureGen) throw await abandonCaptureStartup(tabId, sessionId);
@@ -773,7 +780,7 @@ async function stopAudioCapture({ preserveGen = false } = {}) {
 
   if (myStopGen !== bgCaptureGen) return { success: true }; // a newer capture started while stopping
   capturedTabId = null;
-  movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
+  movieState = emptyMovieState();
   try { await saveMovieState(); } catch (_) {}
   try { await clearPendingEq(); } catch (_) {}
   try { await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false }); } catch (_) {}
@@ -805,7 +812,102 @@ async function stopEngineConfirmed(sessionId, expectedGen) {
   return false;
 }
 
-function probeTabVideoState(tabId, timeoutMs = 600) {
+// Is a film showing in this tab? The page answers for itself; when it shows no picture but holds frames big enough for a
+// player, the frames are looked into as well (1.5.14). `frames: false` leaves that out (a manual MOVIE choice is in force).
+async function probeTabVideoState(tabId, timeoutMs = 600, { frames = true } = {}) {
+  const until = Date.now() + timeoutMs;
+  const page = await askPage(tabId, timeoutMs);
+  if (page.state === 'video' || !frames || !(page.frames > 0)) return page;
+  const answer = await Promise.race([
+    lookInFrames(tabId, page.frames).catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve('late'), Math.max(50, until - Date.now())))
+  ]);
+  if (answer === 'late') return { state: 'unknown', videoWidth: 0, videoHeight: 0 };
+  return answer || page;
+}
+
+// Films in embedded players (1.5.14). content.js runs in the page only, so a <video> inside an <iframe> was never seen:
+// the sound stayed on the music buffer, about 45 ms later than it needs to be, unless MOVIE was switched on by hand.
+// Once a frame has shown a film, only that frame is asked. Otherwise all of them are: with every look for 15 s after
+// something changed (the EQ was switched on, the page's address, its number of player-sized frames, or the tab starting or
+// ceasing to sound), and every 6 s after that.
+const FRAME_SEARCH_MS = 15000;
+const FRAME_SEARCH_REST_MS = 6000;
+let frameWatch = { tabId: null, frames: 0, changedAt: 0, searchedAt: 0, filmFrame: null };
+function searchFramesAgain(tabId) {
+  if (frameWatch.tabId !== tabId) frameWatch = { tabId, frames: 0, filmFrame: null };
+  frameWatch.changedAt = Date.now();
+  frameWatch.searchedAt = 0;
+}
+
+async function lookInFrames(tabId, frames) {
+  if (frameWatch.tabId !== tabId) searchFramesAgain(tabId);
+  const watch = frameWatch;
+  const film = (v) => ({ state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight });
+  if (watch.filmFrame !== null) {
+    // If that frame is gone executeScript refuses, and the search below starts at once.
+    const [reply] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [watch.filmFrame] }, func: filmInFrame, args: [true], injectImmediately: true
+    }).catch(() => []);
+    const seen = reply && reply.result;
+    if (seen && seen.film) return film(seen.film);
+    if (seen && seen.loading) return { state: 'unknown', videoWidth: 0, videoHeight: 0 };
+    watch.filmFrame = null;
+    searchFramesAgain(tabId);
+  }
+  if (watch.frames !== frames) { watch.frames = frames; searchFramesAgain(tabId); }
+  const now = Date.now();
+  if (now - watch.changedAt >= FRAME_SEARCH_MS && now - watch.searchedAt < FRAME_SEARCH_REST_MS) return null;
+  watch.searchedAt = now;
+  const replies = await chrome.scripting.executeScript({
+    target: { tabId, allFrames: true }, func: filmInFrame, args: [false], injectImmediately: true
+  });
+  const seen = (replies || []).filter((r) => r && r.result);
+  // A film that has not been started counts only while nothing else in the tab is being heard, as in the page itself.
+  const heard = seen.some((r) => r.result.heard);
+  const hit = seen.find((r) => r.result.film && r.result.film.started) || (heard ? null : seen.find((r) => r.result.film));
+  if (!hit) return null;
+  watch.filmFrame = hit.frameId;
+  return film(hit.result.film);
+}
+
+// Runs inside a frame of the captured tab, handed over by executeScript: it can use nothing from outside itself. A film
+// there is a picture of at least 320 x 180 that is on show and has its sound on, which leaves out the usual muted
+// advertisement. `known`: this frame has shown the film already, so muting it for a moment changes nothing.
+function filmInFrame(known) {
+  const media = [];
+  const walk = (root) => {
+    media.push(...root.querySelectorAll('video, audio'));
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  const playing = (m) => !m.paused && !m.ended;
+  const soundOn = (m) => !m.muted && m.volume > 0;
+  const heard = media.some((m) => playing(m) && soundOn(m));
+  if (window === window.top) return { film: null, loading: false, heard }; // content.js has answered for the page itself
+  const onShow = (v) => {
+    const r = v.getBoundingClientRect();
+    if (r.width < 320 || r.height < 180) return false;
+    for (let e = v; e && e.nodeType === 1; e = e.parentElement || e.getRootNode().host || null) {
+      const cs = getComputedStyle(e);
+      if (cs.display === 'none' || cs.visibility !== 'visible' || parseFloat(cs.opacity) <= 0.05) return false;
+    }
+    return true;
+  };
+  let film = null, loading = false;
+  for (const v of media) {
+    if (v.tagName !== 'VIDEO' || !onShow(v) || !(known || soundOn(v))) continue;
+    if (!(v.videoWidth > 0 && v.videoHeight > 0)) {
+      if (v.readyState === 0 && (v.currentSrc || v.srcObject)) loading = true;
+      continue;
+    }
+    const started = !v.ended && (!v.paused || v.currentTime > 0);
+    if (!film || (started && !film.started)) film = { videoWidth: v.videoWidth, videoHeight: v.videoHeight, started };
+  }
+  return { film, loading, heard };
+}
+
+function askPage(tabId, timeoutMs) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (value) => {
@@ -850,24 +952,21 @@ async function pollCapturedTabVideo(opts = {}) {
   if (!capturedTabId || !movieState.captureSessionId) return;
   const sessionId = movieState.captureSessionId;
   const tabId = capturedTabId;
-  const res = await probeTabVideoState(tabId, 700);
+  const res = await probeTabVideoState(tabId, 700, { frames: movieState.override === null });
   if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
+  const before = `${movieState.detected} ${movieState.audioSince}`;
   if (res.state === 'video') {
-    movieState.audioStreak = 0;
+    movieState.audioSince = 0;
     movieState.detected = true;
   } else if (res.state === 'audio') {
-    if (movieState.detected) {
-      movieState.audioStreak = (movieState.audioStreak || 0) + 1;
-      if (movieState.audioStreak >= 2) {
-        movieState.detected = false;
-        movieState.audioStreak = 0;
-      }
-    } else {
+    if (!movieState.detected) movieState.audioSince = 0;
+    else if (!movieState.audioSince) movieState.audioSince = Date.now();
+    else if (Date.now() - movieState.audioSince >= PICTURE_GONE_MS) {
       movieState.detected = false;
-      movieState.audioStreak = 0;
+      movieState.audioSince = 0;
     }
   }
-  await saveMovieState();
+  if (before !== `${movieState.detected} ${movieState.audioSince}`) await saveMovieState(); // most looks change nothing
   if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
   if (movieState.override === null && movieState.detected !== movieState.effective) {
     // Wake recovery is already on this queue, so it applies the switch itself. Every other caller waits its turn.
@@ -919,8 +1018,8 @@ async function handleSetMovieMode(message) {
     if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) {
       return { success: false, error: 'Capture session changed', ...moviePayload() };
     }
-    if (vRes?.state === 'video') { movieState.detected = true; movieState.audioStreak = 0; }
-    else if (vRes?.state === 'audio') { movieState.detected = false; movieState.audioStreak = 0; }
+    if (vRes?.state === 'video') { movieState.detected = true; movieState.audioSince = 0; }
+    else if (vRes?.state === 'audio') { movieState.detected = false; movieState.audioSince = 0; }
   }
   const targetMode = candidateOverride !== null ? candidateOverride : !!movieState.detected;
   const engineRes = await sendOffscreen({ type: 'SET_ENGINE_MOVIE_MODE', movieMode: targetMode });
@@ -958,7 +1057,7 @@ async function recoverCaptureSessionOnWake() {
         effective: engineMovieMode,
         override: movieState.tabId === status.tabId ? movieState.override : null,
         detected: engineMovieMode,
-        audioStreak: 0
+        audioSince: 0
       };
     } else {
       movieState.effective = engineMovieMode;
@@ -1073,8 +1172,11 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 // A navigation on the captured tab can swap audio for video. The watcher also polls on its own timer.
-chrome.tabs.onUpdated.addListener((tabId) => {
-  if (tabId && tabId === capturedTabId) pollCapturedTabVideo().catch(() => {});
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (!tabId || tabId !== capturedTabId) return;
+  // Another address, or the tab starting or ceasing to sound: a film in a frame may have begun (1.5.14).
+  if (change && (change.url || typeof change.audible === 'boolean')) searchFramesAgain(tabId);
+  pollCapturedTabVideo().catch(() => {});
 });
 
 // Stay-open window (single instance). `minibar` asks the window to highlight its Mini bar button.

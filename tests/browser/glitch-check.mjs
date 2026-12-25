@@ -1,7 +1,7 @@
 // tests/browser/glitch-check.mjs - Count audio dropouts in the extension's live engine (diagnostic, 2026-10-10).
 //
 // Same isolation as run.mjs (do not weaken): fresh temporary profile, every host except the local fixture server
-// resolves to NOTFOUND, --mute-audio, synthetic tone only. The engine runs at the Mac's default output rate.
+// resolves to NOTFOUND, no output device (proved by silent.mjs before anything plays), synthetic tone only. The engine runs at the Mac's default output rate.
 // A dropout is a stretch where the engine did not deliver audio in time and Chrome played silence instead
 // (AudioContext.playoutStats: fallback frames). Each one is heard as a click.
 //
@@ -13,6 +13,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSilent } from './silent.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extDir = realpathSync(resolve(process.argv[2]));
@@ -73,6 +74,7 @@ const context = await chromium.launchPersistentContext(profile, {
     '--no-first-run', '--no-default-browser-check'],
   viewport: { width: 800, height: 600 }
 });
+assertSilent(profile);
 
 async function evalOffscreen(expression) {
   const list = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();

@@ -24,6 +24,7 @@ function fakeTimers() {
     setInterval(fn) { const id = seq++; items.push({ id, fn, kind: 'interval' }); return id; },
     clearInterval(id) { const i = items.findIndex((t) => t.id === id); if (i >= 0) items.splice(i, 1); },
     pending: () => items.length,
+    started: () => seq - 1,
     fire() { const due = items.slice(); for (const t of due) { if (t.kind === 'timeout') { const i = items.findIndex((x) => x.id === t.id); if (i >= 0) items.splice(i, 1); } t.fn(); } }
   };
 }
@@ -32,6 +33,7 @@ function fakeTimers() {
 
 function loadOffscreen() {
   const timers = fakeTimers();
+  const clock = { now: 1e6 };
   const contexts = [];
   const worklets = [];
   let gumCalls = 0;
@@ -43,6 +45,7 @@ function loadOffscreen() {
   let holdModuleUrl = null;
   const moduleWaiters = [];
   let failResume = false;
+  let hangResume = false;
   const messages = [];
   let listener = null;
 
@@ -101,7 +104,11 @@ function loadOffscreen() {
         const wanted = !holdModuleUrl || String(url).includes(holdModuleUrl);
         if (holdModule && this.n === holdOnContext && wanted) await new Promise((r) => moduleWaiters.push(r));
       } };
-      this.resume = async () => { if (failResume && this.n > 1) throw new Error('resume failed'); this.state = 'running'; };
+      this.resume = async () => {
+        if (hangResume && this.n > 1) await new Promise(() => {}); // a dead output device never answers
+        if (failResume && this.n > 1) throw new Error('resume failed');
+        this.state = 'running';
+      };
       this.close = () => { this.state = 'closed'; return Promise.resolve(); };
       this.createGain = () => new Gain();
       this.createBiquadFilter = () => new Biquad();
@@ -117,7 +124,7 @@ function loadOffscreen() {
     return { id: 'stream-' + gumCalls, track, getTracks: () => [track], getAudioTracks: () => [track] };
   }
   const sandbox = {
-    console, Math, Number, Object, Array, Error, String, Boolean, isFinite, Infinity, Float32Array, Promise,
+    console, Math, Number, Object, Array, Error, String, Boolean, isFinite, Infinity, Float32Array, Promise, Date: { now: () => clock.now },
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     AudioContext, AudioWorkletNode,
     navigator: { mediaDevices: { getUserMedia: () => {
@@ -127,7 +134,7 @@ function loadOffscreen() {
     } } },
     chrome: { runtime: {
       getURL: (p) => 'chrome-extension://test/' + p,
-      sendMessage: () => Promise.resolve(),
+      sendMessage: (m) => { messages.push(m); return Promise.resolve(); },
       onMessage: { addListener(fn) { listener = fn; } },
       lastError: null
     } }
@@ -163,7 +170,7 @@ function loadOffscreen() {
     await drain();
   }
   return {
-    sandbox, timers, contexts, worklets, messages, listener,
+    sandbox, timers, contexts, worklets, messages, listener, clock,
     premature: () => premature,
     gumCalls: () => gumCalls,
     trackStops: () => trackStops,
@@ -174,6 +181,7 @@ function loadOffscreen() {
     releaseModules,
     moduleWaiters,
     setFailResume(v) { failResume = v; },
+    setHangResume(v) { hangResume = v; },
     state: () => sandbox.__movieTest(),
     async call(type, message) {
       const msg = Object.assign({ type }, message);
@@ -365,8 +373,13 @@ function pick(bag, keys) {
 
 function loadBackground() {
   const timers = fakeTimers();
+  const clock = { now: 1e6 };
   const local = {};
   const session = {};
+  const log = [];            // what happened in which order: page questions, frame looks, the engine's page
+  let sessionWrites = 0;
+  let frames = {};           // frameId -> what filmInFrame returns there; a missing id refuses, as Chrome does
+  let onUpdated = null;
   // owner: the capture session the engine runs for (1.5.13); a STOP naming another session leaves it alone, as offscreen.js does.
   const engine = { starts: [], sets: [], stops: 0, stopMsgs: [], broadcasts: [], capturing: false, movieMode: false, nextStart: null, nextSet: null, holdStart: false, holdStop: false, holdStatusAfter: 0,
     owner: null, refuseStop: false, silentStop: false, closeFails: false, closes: 0 };
@@ -392,6 +405,7 @@ function loadBackground() {
   const area = (bag) => ({
     get: (keys) => Promise.resolve(pick(bag, keys)),
     set: (obj) => {
+      if (bag === session) sessionWrites++;
       const apply = () => { Object.assign(bag, obj); return Promise.resolve(); };
       if (bag === session && sessionSetHoldsLeft > 0) {
         sessionSetHoldsLeft--;
@@ -462,11 +476,12 @@ function loadBackground() {
     sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
     tabs: {
       onRemoved: { addListener() {} },
-      onUpdated: { addListener() {} },
+      onUpdated: { addListener(fn) { onUpdated = fn; } },
       query: async () => tabs.map((t) => ({ ...t })),
       get: async (id) => tabs.find((t) => t.id === id) || null,
       sendMessage(tabId, msg, cb) {
         if (msg && msg.type === 'GET_VIDEO_STATE') {
+          log.push('page');
           const reply = () => { if (typeof cb === 'function') cb(videoByTab.get(tabId) || { state: 'audio', videoWidth: 0, videoHeight: 0 }); };
           if (holdProbe) { probeHolds.push(reply); return Promise.resolve(); }
           reply();
@@ -484,14 +499,20 @@ function loadBackground() {
       return Promise.resolve('stream-' + streamSerial);
     } },
     offscreen: {
-      createDocument: async () => { offscreenOpen = true; },
+      createDocument: async () => { log.push('engine page'); offscreenOpen = true; },
       closeDocument: async () => { if (engine.closeFails) throw new Error('synthetic close failure'); engine.closes++; offscreenOpen = false; engine.capturing = false; engine.owner = null; }
     },
-    scripting: { executeScript: async () => [] },
+    scripting: { executeScript: async ({ target, func, args }) => {
+      if (!func) return [];
+      const ids = target.allFrames ? Object.keys(frames).map(Number) : target.frameIds;
+      log.push(target.allFrames ? 'all frames' : `frame ${ids.join()}`);
+      for (const id of ids) if (!(id in frames)) throw new Error(`No frame with id ${id} in tab with id ${target.tabId}.`);
+      return ids.map((frameId) => ({ frameId, result: typeof frames[frameId] === 'function' ? frames[frameId](args[0]) : frames[frameId] }));
+    } },
     windows: { getLastFocused: async () => ({ id: 1 }), create: async () => ({ id: 2 }), update: async () => {}, remove: async () => {} }
   };
   const sandbox = {
-    console, Math, Number, Object, Array, Error, String, Boolean, Date, Promise, isFinite, Infinity, Map, Set,
+    console, Math, Number, Object, Array, Error, String, Boolean, Date: { now: () => clock.now }, Promise, isFinite, Infinity, Map, Set,
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     chrome
   };
@@ -502,7 +523,7 @@ function loadBackground() {
       movieState: {
         captureSessionId: movieState.captureSessionId, tabId: movieState.tabId,
         effective: movieState.effective, override: movieState.override,
-        detected: movieState.detected, audioStreak: movieState.audioStreak
+        detected: movieState.detected, audioSince: movieState.audioSince
       }
     });
     globalThis.__resetHydration = (next) => {
@@ -516,7 +537,7 @@ function loadBackground() {
           effective: !!next.effective,
           override: next.override === true ? true : next.override === false ? false : null,
           detected: !!next.detected,
-          audioStreak: next.audioStreak || 0
+          audioSince: next.audioSince || 0
         };
       }
     };
@@ -531,7 +552,10 @@ function loadBackground() {
     });
   }
   return {
-    sandbox, timers, engine, local, session, tabs, videoByTab, send, onMessage, badge,
+    sandbox, timers, engine, local, session, tabs, videoByTab, send, onMessage, badge, clock, log,
+    tabUpdated: (tabId, change) => onUpdated(tabId, change),
+    setFrames(v) { frames = v; },
+    sessionWrites: () => sessionWrites,
     command: (name) => onCommand(name),
     failNextStream(message) { streamError = message; },
     ops: () => ops,
@@ -712,7 +736,7 @@ test('background: wake recovery with no UI restores the tab, reconciles the engi
   assert.equal(bg.state().capturedTabId, null);
   bg.local.capturedTabId = 5;
   bg.local.isAudioCapturing = true;
-  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: false, override: true, detected: false, audioStreak: 0 };
+  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: false, override: true, detected: false, audioSince: 0 };
   bg.tabs.push({ id: 5, url: 'https://example.com/video', title: 'Video', active: true, audible: true, windowId: 1 });
   bg.videoByTab.set(5, { state: 'unknown' });
   bg.setOffscreen(true);
@@ -758,7 +782,7 @@ test('background: Stop during wake recovery does not resurrect the session', asy
   await bg.ready();
   bg.local.capturedTabId = 5;
   bg.local.isAudioCapturing = true;
-  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: true, override: null, detected: true, audioStreak: 0 };
+  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: true, override: null, detected: true, audioSince: 0 };
   bg.tabs.push({ id: 5, url: 'https://example.com/video', title: 'Video', active: true, audible: true, windowId: 1 });
   bg.setOffscreen(true);
   bg.engine.capturing = true;
@@ -782,7 +806,7 @@ test('background: Stop during a wake save cannot leave the recovered session for
   await bg.ready();
   bg.local.capturedTabId = 5;
   bg.local.isAudioCapturing = true;
-  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: true, override: true, detected: false, audioStreak: 0 };
+  bg.session.movieState = { captureSessionId: 12345, tabId: 5, effective: true, override: true, detected: false, audioSince: 0 };
   bg.tabs.push({ id: 5, url: 'https://example.com/video', title: 'Video', active: true, audible: true, windowId: 1 });
   bg.setOffscreen(true);
   bg.engine.capturing = true;
@@ -801,7 +825,7 @@ test('background: Stop during a wake save cannot leave the recovered session for
   assert.equal(bg.session.movieState.captureSessionId, 0);
   assert.equal(bg.session.movieState.override, null);
   assert.equal(bg.session.movieState.effective, false);
-  bg.sandbox.__resetHydration({ captureSessionId: 999, tabId: 5, effective: true, override: true, detected: true, audioStreak: 4 });
+  bg.sandbox.__resetHydration({ captureSessionId: 999, tabId: 5, effective: true, override: true, detected: true, audioSince: 4 });
   const state = await bg.send({ type: 'GET_STATE' });
   assert.equal(state.isCapturing, false);
   assert.equal(state.movieMode, false);
@@ -952,8 +976,9 @@ test('offscreen (1.5.13): a stop naming an old session leaves a newer capture ru
 
 // ---------- content.js ----------
 
-function loadContent() {
+function loadContent({ host = 'example.test' } = {}) {
   const timers = fakeTimers();
+  const clock = { now: 1e6 };
   const hints = [];
   const styles = new Map();
   const listeners = [];
@@ -1005,7 +1030,7 @@ function loadContent() {
     Object.assign(el, props);
     return el;
   }
-  function queryAll(root, sel) {
+  function queryAll(root, sel, shadow = true) {
     const out = [];
     const walk = (node) => {
       for (const c of node.children || []) {
@@ -1013,7 +1038,7 @@ function loadContent() {
         if (sel === '*' || sel === tag) out.push(c);
         if (sel === 'source[src]' && tag === 'source' && c.src) out.push(c);
         walk(c);
-        if (c.shadowRoot) walk(c.shadowRoot);
+        if (shadow && c.shadowRoot) walk(c.shadowRoot);
       }
     };
     walk(root);
@@ -1023,7 +1048,8 @@ function loadContent() {
     title: 'Fixture', pictureInPictureElement: null, fullscreenElement: null, children: [],
     addEventListener(type, fn, opts) { listeners.push({ type, fn, opts }); },
     querySelector(sel) { return queryAll(document.documentElement, sel)[0] || null; },
-    querySelectorAll(sel) { return queryAll(document.documentElement, sel); }
+    querySelectorAll(sel) { return queryAll(document.documentElement, sel); },
+    getElementsByTagName(tag) { return queryAll(document.documentElement, tag, false); }
   };
   document.documentElement = makeEl('html');
   document.body = makeEl('body');
@@ -1031,9 +1057,9 @@ function loadContent() {
   document.documentElement._root = document;
   document.body._root = document;
   const sandbox = {
-    console, Math, Number, Object, Array, Error, String, Boolean, Promise, isFinite, WeakSet,
+    console, Math, Number, Object, Array, Error, String, Boolean, Promise, isFinite, WeakSet, Date: { now: () => clock.now },
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, setInterval: timers.setInterval, clearInterval: timers.clearInterval,
-    document, window: null, location: { hostname: 'example.test', href: 'http://example.test/page' },
+    document, window: null, location: { hostname: host, href: `http://${host}/page` },
     MutationObserver: class {
       constructor(fn) { this.fn = fn; this.observing = []; observers.push(this); }
       observe(root, options) { this.observing.push({ root, options }); }
@@ -1063,7 +1089,9 @@ function loadContent() {
     parent.appendChild(el);
     return el;
   }
-  return { sandbox, document, styles, listeners, hints, timers, observers, ask, reset, add, makeEl };
+  // A change somewhere in the page that says nothing about a <video>.
+  const change = () => notifyStyle(document.body);
+  return { sandbox, document, styles, listeners, hints, timers, observers, ask, reset, add, makeEl, change, clock };
 }
 
 test('content: audio-only pages, a silent video file, and hidden video are audio', () => {
@@ -1117,6 +1145,8 @@ test('content: hiding an ancestor and a change inside an open shadow root both p
   const visible = { src: '/clip.mp4', readyState: 4, videoWidth: 640, videoHeight: 360, rect: { width: 640, height: 360, top: 0, left: 0, right: 640, bottom: 360 } };
   {
     const page = loadContent();
+    assert.equal(page.observers.length, 0, 'the page is watched before the worker has asked (1.5.14)');
+    page.ask();
     const obs = page.observers[0];
     assert.ok(obs, 'no video observer');
     const doc = obs.observing.find((o) => o.root === page.document.documentElement);
@@ -1205,4 +1235,341 @@ test("offscreen (1.5.6, L-02): pitchTarget, applyRoutingToGraph, and applyRoutin
   eng.state().pitchNode.port.onmessage({ data: { primed: true } });
   assert.equal(eng.state().pitchWetGain.gain.value, 1);
   assert.equal(eng.state().pitchDryGain.gain.value, 0);
+});
+
+// ---------- 1.5.14: films in frames, the watch, the debounce, a dead output ----------
+
+const SIZE = (width, height) => ({ rect: { width, height, top: 0, left: 0, right: width, bottom: height } });
+const FILM = { src: '/film.mp4', readyState: 4, videoWidth: 1280, videoHeight: 720, currentTime: 5, ...SIZE(640, 360) };
+const plain = (v) => JSON.parse(JSON.stringify(v));
+
+test('content (1.5.14): a page is watched only while the worker asks, and a change on a page without video costs nothing', () => {
+  const page = loadContent();
+  let walks = 0;
+  const all = page.document.querySelectorAll.bind(page.document);
+  page.document.querySelectorAll = (sel) => { if (sel === '*') walks++; return all(sel); };
+  // The EQ is off, or on another tab: nobody asks.
+  page.change();
+  for (const type of ['play', 'loadedmetadata', 'fullscreenchange']) page.listeners.find((l) => l.type === type).fn();
+  assert.equal(page.observers.length, 0);
+  assert.equal(page.timers.pending(), 0);
+  assert.equal(walks, 0);
+  assert.equal(page.hints.length, 0);
+  // Asked: watched. Without a <video> on the page a change needs no look.
+  assert.equal(page.ask().state, 'audio');
+  assert.equal(page.observers[0].observing.length, 1);
+  walks = 0;
+  for (let i = 0; i < 50; i++) page.change();
+  assert.equal(walks, 0);
+  assert.equal(page.timers.pending(), 0);
+  // The questions stop: the first change 5 s later ends the watch, and the next question starts it again.
+  page.clock.now += 5000;
+  page.change();
+  assert.equal(page.observers[0].observing.length, 0);
+  page.ask();
+  assert.equal(page.observers.at(-1).observing.length, 1);
+});
+
+test('content (1.5.14): a page that never stops changing still gets its look, and says only what the worker does not know', () => {
+  const page = loadContent();
+  const film = page.add(page.document.body, 'video', FILM);
+  assert.equal(page.ask().state, 'video');
+  film.style.display = 'none';
+  const started = page.timers.started();
+  for (let i = 0; i < 20; i++) page.change(); // a progress bar, every few milliseconds
+  assert.equal(page.timers.started(), started, 'a change started the wait again');
+  page.timers.fire();
+  assert.deepEqual(page.hints.map((h) => h.state), ['audio']);
+  // Back again, but the worker's own question comes first: nothing left to say.
+  film.style.display = 'block';
+  assert.equal(page.ask().state, 'video');
+  page.timers.fire();
+  assert.equal(page.hints.length, 1);
+});
+
+test('content (1.5.14): player-sized frames are reported when the page shows no picture of its own, never on Tidal', () => {
+  const page = loadContent();
+  const player = page.add(page.document.body, 'iframe', SIZE(960, 540));
+  page.add(page.document.body, 'iframe', SIZE(300, 250)); // an advertisement
+  assert.deepEqual(plain(page.ask()), { state: 'audio', videoWidth: 0, videoHeight: 0, frames: 1 });
+  page.styles.set(player, { display: 'block', visibility: 'hidden', opacity: '1' });
+  assert.deepEqual(plain(page.ask()), { state: 'audio', videoWidth: 0, videoHeight: 0 });
+  page.styles.clear();
+  page.add(page.document.body, 'video', { src: '/teaser.mp4', readyState: 0, ...SIZE(640, 360) }); // never loads
+  assert.deepEqual(plain(page.ask()), { state: 'unknown', videoWidth: 0, videoHeight: 0, frames: 1 });
+  page.add(page.document.body, 'video', FILM);
+  assert.deepEqual(plain(page.ask()), { state: 'video', videoWidth: 1280, videoHeight: 720 });
+  const tidal = loadContent({ host: 'listen.tidal.com' });
+  tidal.add(tidal.document.body, 'iframe', SIZE(960, 540));
+  assert.deepEqual(plain(tidal.ask()), { state: 'audio', videoWidth: 0, videoHeight: 0 });
+});
+
+test('content (1.5.14): a video nobody started, or one that has run out, is not the film while music plays beside it', () => {
+  const beside = (video, audio) => {
+    const page = loadContent();
+    if (audio) page.add(page.document.body, 'audio', { src: '/song.mp3', paused: false, ...audio });
+    page.add(page.document.body, 'video', { ...FILM, ...video });
+    return page.ask().state;
+  };
+  assert.equal(beside({ currentTime: 0 }, {}), 'audio', 'a loaded trailer beside music');
+  assert.equal(beside({ currentTime: 90, ended: true }, {}), 'audio', 'a finished trailer beside music');
+  assert.equal(beside({ currentTime: 12 }, {}), 'video', 'a paused film stays a film');
+  assert.equal(beside({ currentTime: 0, paused: false }, {}), 'video', 'a starting film');
+  assert.equal(beside({ currentTime: 0 }, { muted: true }), 'video', 'nothing else is heard');
+  assert.equal(beside({ currentTime: 0 }, null), 'video', 'a film waiting at 0:00 is ready before it starts');
+});
+
+// filmInFrame as Chrome runs it: only its own source, inside a frame.
+function inFrame(media, { known = false, top = false } = {}) {
+  const bg = read('background.js');
+  const source = bg.slice(bg.indexOf('function filmInFrame('), bg.indexOf('\nfunction askPage('));
+  const window = {};
+  window.top = top ? window : {};
+  const list = media.map(({ w = 640, h = 360, ...m }) => ({
+    tagName: 'VIDEO', nodeType: 1, paused: false, ended: false, muted: false, volume: 1, currentTime: 5, readyState: 4, currentSrc: 'blob:x',
+    videoWidth: 1280, videoHeight: 720, parentElement: null, getRootNode: () => ({}), getBoundingClientRect: () => ({ width: w, height: h }), ...m
+  }));
+  const ctx = vm.createContext({
+    window, document: { querySelectorAll: (sel) => (sel === '*' ? [] : list) },
+    getComputedStyle: (el) => ({ display: 'block', visibility: 'visible', opacity: '1', ...el.css })
+  });
+  return plain(vm.runInContext(`(${source})(${known})`, ctx));
+}
+
+test('background (1.5.14): inside a frame a film is a picture of player size, on show, with its sound on', () => {
+  const film = { videoWidth: 1280, videoHeight: 720, started: true };
+  assert.deepEqual(inFrame([{}]), { film, loading: false, heard: true });
+  assert.equal(inFrame([{ muted: true }]).film, null, 'a muted advertisement');
+  assert.equal(inFrame([{ volume: 0 }]).film, null);
+  assert.equal(inFrame([{ w: 300, h: 169 }]).film, null, 'a small one');
+  assert.equal(inFrame([{ css: { visibility: 'hidden' } }]).film, null);
+  assert.equal(inFrame([{ css: { opacity: '0' } }]).film, null);
+  assert.equal(inFrame([{ videoWidth: 0, videoHeight: 0 }]).film, null, 'sound without a picture');
+  assert.deepEqual(inFrame([{ muted: true }], { known: true }).film, film, 'the known film, muted for a moment');
+  assert.equal(inFrame([{ paused: true, currentTime: 0 }]).film.started, false);
+  assert.deepEqual(inFrame([{ paused: true, currentTime: 0 }, {}]).film, film, 'the one that is running wins');
+  assert.equal(inFrame([{ videoWidth: 0, videoHeight: 0, readyState: 0 }], { known: true }).loading, true, 'the next episode is loading');
+  assert.deepEqual(inFrame([{}], { top: true }), { film: null, loading: false, heard: true }, 'content.js answers for the page itself');
+});
+
+const inside = { film: { videoWidth: 1280, videoHeight: 720, started: true }, loading: false, heard: true };
+const nothing = { film: null, loading: false, heard: false };
+
+test('background (1.5.14): a film in an embedded player starts in Movie mode, and from then on only its frame is asked', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  const asked = [];
+  bg.videoByTab.set(7, { state: 'audio', videoWidth: 0, videoHeight: 0, frames: 2 });
+  bg.setFrames({ 0: nothing, 11: nothing, 12: (known) => { asked.push(known); return inside; } });
+  await capture(bg, 7);
+  assert.equal(bg.engine.starts[0].movieMode, true);
+  assert.equal(snap(bg).detected, true);
+  const look = async () => { bg.log.length = 0; bg.clock.now += 1500; await bg.sandbox.pollCapturedTabVideo(); return bg.log.slice(); };
+  assert.deepEqual(await look(), ['page', 'frame 12']);
+  assert.deepEqual(asked, [false, true], 'the known frame is asked as the known one');
+  // The next episode loads in the same frame: nothing changes meanwhile.
+  bg.setFrames({ 0: nothing, 12: { film: null, loading: true, heard: false } });
+  assert.deepEqual(await look(), ['page', 'frame 12']);
+  assert.equal(snap(bg).audioSince, 0);
+  // The player is put into a new frame: the old one refuses, and the same look finds the new one.
+  bg.setFrames({ 0: nothing, 31: inside });
+  assert.deepEqual(await look(), ['page', 'frame 12', 'all frames']);
+  assert.deepEqual(await look(), ['page', 'frame 31']);
+  assert.equal(snap(bg).detected, true);
+  assert.equal(bg.engine.sets.length, 0, 'the engine was never switched');
+  // The player is gone.
+  bg.setFrames({ 0: nothing });
+  await look();
+  await look();
+  assert.equal(snap(bg).detected, false);
+  assert.deepEqual(bg.engine.sets.map((m) => m.movieMode), [false]);
+});
+
+test('background (1.5.14): frames are searched often after a change, every 6 s otherwise, and never without need', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.videoByTab.set(7, { state: 'audio', videoWidth: 0, videoHeight: 0, frames: 1 });
+  bg.setFrames({ 0: nothing, 9: nothing });
+  await capture(bg, 7);
+  const searches = async (looks) => {
+    bg.log.length = 0;
+    for (let i = 0; i < looks; i++) { bg.clock.now += 1500; await bg.sandbox.pollCapturedTabVideo(); }
+    return bg.log.filter((e) => e === 'all frames').length;
+  };
+  assert.equal(await searches(6), 6, 'with every look at first');
+  bg.clock.now += 15000;
+  assert.equal(await searches(12), 3, 'then every 6 s');
+  // The tab starts to sound: the film may have begun.
+  bg.tabUpdated(7, { audible: true });
+  await drain();
+  assert.equal(await searches(2), 2);
+  bg.clock.now += 15000;
+  await searches(1);
+  // Another player-sized frame appears.
+  bg.videoByTab.set(7, { state: 'audio', videoWidth: 0, videoHeight: 0, frames: 2 });
+  assert.equal(await searches(1), 1);
+  // MOVIE was set by hand: what the frames hold decides nothing.
+  await bg.send({ type: 'SET_MOVIE_MODE', movieMode: false });
+  assert.equal(await searches(4), 0);
+  // Back to automatic asks at once, and finds the film.
+  bg.setFrames({ 0: nothing, 9: inside });
+  const auto = await bg.send({ type: 'SET_MOVIE_MODE', resetAuto: true });
+  assert.equal(auto.movieMode, true);
+  // No player-sized frame on the page (Tidal, most music pages): none is ever looked into.
+  const quiet = loadBackground();
+  await quiet.ready();
+  await capture(quiet, 7);
+  for (let i = 0; i < 8; i++) { quiet.clock.now += 1500; await quiet.sandbox.pollCapturedTabVideo(); }
+  assert.deepEqual([...new Set(quiet.log)], ['page', 'engine page']);
+});
+
+test('background (1.5.14): a film in a frame that has not been started counts only while nothing else is heard', async () => {
+  const waiting = { film: { ...inside.film, started: false }, loading: false, heard: false };
+  for (const [music, want] of [[false, true], [true, false]]) {
+    const bg = loadBackground();
+    await bg.ready();
+    bg.videoByTab.set(7, { state: 'audio', videoWidth: 0, videoHeight: 0, frames: 1 });
+    bg.setFrames({ 0: { ...nothing, heard: music }, 5: waiting });
+    await capture(bg, 7);
+    assert.equal(bg.engine.starts[0].movieMode, want, `music beside it: ${music}`);
+  }
+});
+
+test('background (1.5.14): the picture must be gone for a while; two readings in one moment change nothing', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  const picture = { state: 'video', videoWidth: 1280, videoHeight: 720 };
+  const gone = { state: 'audio', videoWidth: 0, videoHeight: 0 };
+  bg.videoByTab.set(7, picture);
+  await capture(bg, 7);
+  assert.equal(snap(bg).effective, true);
+  // The player swaps its <video> between episodes; the title and the status change in the same moment.
+  bg.videoByTab.set(7, gone);
+  bg.tabUpdated(7, { title: 'Episode 2' });
+  bg.tabUpdated(7, { status: 'complete' });
+  await drain();
+  assert.equal(snap(bg).detected, true);
+  bg.clock.now += 900;
+  bg.videoByTab.set(7, picture);
+  await bg.sandbox.pollCapturedTabVideo();
+  assert.equal(snap(bg).audioSince, 0);
+  assert.equal(bg.engine.sets.length, 0, 'the engine was switched for a moment without a picture');
+  // Gone for good: the next regular look, 1.5 s after the first, switches.
+  bg.videoByTab.set(7, gone);
+  await bg.sandbox.pollCapturedTabVideo();
+  bg.clock.now += 1500;
+  await bg.sandbox.pollCapturedTabVideo();
+  assert.equal(snap(bg).detected, false);
+  assert.deepEqual(bg.engine.sets.map((m) => m.movieMode), [false]);
+  // A look that changes nothing writes nothing.
+  const writes = bg.sessionWrites();
+  for (let i = 0; i < 5; i++) { bg.clock.now += 1500; await bg.sandbox.pollCapturedTabVideo(); }
+  assert.equal(bg.sessionWrites(), writes);
+});
+
+test('background (1.5.14): the first look runs while the engine page opens, so a slow tab still starts in the right mode', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.videoByTab.set(7, { state: 'video', videoWidth: 640, videoHeight: 360 });
+  bg.setHoldProbe(true);
+  const starting = bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 7 });
+  await until(() => bg.log.includes('engine page'), 'engine page');
+  await drain();
+  assert.deepEqual(bg.log.slice(0, 2), ['page', 'engine page']);
+  assert.equal(bg.engine.starts.length, 0, 'the engine waits for the answer');
+  bg.probeHolds.shift()();
+  const res = await starting;
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(res.success, true, res.error);
+  assert.equal(bg.engine.starts[0].movieMode, true);
+});
+
+test('offscreen (1.5.14): an output that stops by itself is replaced after a second, on the same stream and in the same mode', async () => {
+  const eng = loadOffscreen();
+  await eng.sandbox.startCapture('sid', { bass: 7 }, null, true);
+  const { audioCtx: dead, currentStream: stream } = eng.state();
+  assert.equal(eng.timers.pending(), 0);
+  dead.state = 'suspended';
+  dead.onerror();
+  dead.onstatechange(); // Chrome sends both: one replacement
+  assert.equal(eng.timers.pending(), 1);
+  eng.timers.fire();
+  await drain();
+  const now = eng.state();
+  assert.notEqual(now.audioCtx, dead);
+  assert.equal(now.audioCtx.state, 'running');
+  assert.equal(now.audioCtx.latencyHint, 'interactive');
+  assert.equal(now.currentStream, stream);
+  assert.equal(now.isCapturing, true);
+  assert.equal(now.bassNode.gain.value, 7);
+  assert.equal(dead.state, 'closed');
+  assert.equal(eng.gumCalls(), 1);
+  assert.equal(eng.timers.pending(), 0);
+  assert.deepEqual(eng.messages, []);
+  // The replaced context can say what it likes.
+  dead.state = 'suspended';
+  dead.onstatechange();
+  assert.equal(eng.timers.pending(), 0);
+});
+
+test('offscreen (1.5.14): Chrome\'s own interruption, a recovery and a Stop are left alone', async () => {
+  const eng = loadOffscreen();
+  await eng.sandbox.startCapture('sid', {}, null, false);
+  const ctx = eng.state().audioCtx;
+  ctx.state = 'interrupted'; // for instance the lid was closed: Chrome runs it again by itself
+  ctx.onstatechange();
+  assert.equal(eng.timers.pending(), 0);
+  ctx.state = 'suspended';
+  ctx.onstatechange();
+  ctx.state = 'running'; // back within the second
+  eng.timers.fire();
+  await drain();
+  assert.equal(eng.state().audioCtx, ctx);
+  assert.equal(eng.contexts.length, 1);
+  ctx.state = 'suspended';
+  ctx.onstatechange();
+  assert.equal(eng.timers.pending(), 1);
+  eng.sandbox.stopCapture();
+  assert.equal(eng.timers.pending(), 0, 'a stopped engine must not come back');
+  assert.equal(eng.state().isCapturing, false);
+});
+
+test('offscreen (1.5.14): after three failed tries the capture ends and says so, and a later start works', async () => {
+  for (const kind of ['refuses', 'never answers', 'dies again each time']) {
+    const eng = loadOffscreen();
+    await eng.sandbox.startCapture('sid', {}, null, true);
+    if (kind === 'refuses') eng.setFailResume(true);
+    if (kind === 'never answers') eng.setHangResume(true);
+    const die = () => { const c = eng.state().audioCtx; c.state = 'suspended'; c.onstatechange(); };
+    die();
+    for (let i = 1; i <= 3; i++) {
+      assert.equal(eng.state().isCapturing, true, `${kind}, before try ${i}`);
+      assert.equal(eng.timers.pending(), 1, `${kind}, try ${i}`);
+      eng.timers.fire();
+      await drain();
+      if (kind === 'never answers') { eng.timers.fire(); await drain(); } // the 5 s limit
+      if (kind === 'dies again each time') die();
+    }
+    assert.equal(eng.state().isCapturing, false, kind);
+    assert.equal(eng.trackStops(), 1, 'the tab gets its own sound back');
+    assert.deepEqual(eng.messages.map((m) => m.type), ['CAPTURE_ENDED'], kind);
+    assert.equal(eng.timers.pending(), 0, kind);
+    eng.setFailResume(false);
+    eng.setHangResume(false);
+    const again = await eng.sandbox.startCapture('sid-2', {}, null, true);
+    assert.equal(again.success, true, `${kind}: ${again.error}`);
+  }
+  // Well for a while in between: the count starts again.
+  const eng = loadOffscreen();
+  await eng.sandbox.startCapture('sid', {}, null, false);
+  for (let i = 0; i < 6; i++) {
+    const c = eng.state().audioCtx;
+    c.state = 'suspended';
+    c.onstatechange();
+    eng.timers.fire();
+    await drain();
+    eng.clock.now += 60000;
+  }
+  assert.equal(eng.state().isCapturing, true);
+  assert.deepEqual(eng.messages, []);
 });

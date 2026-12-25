@@ -24,6 +24,7 @@
         isPlaying: media ? !media.paused : true,
         currentTime: media ? media.currentTime : 0,
         duration: media ? media.duration : 0,
+        playbackRate: media ? media.playbackRate : 1,
         mediaSrc: media ? media.currentSrc || media.src || '' : '',
         favoriteFound: false,
         isFavorite: false
@@ -248,7 +249,7 @@
   // for instance in Tidal itself). Only 'timeout' means the request demonstrably did nothing.
   function startCourse() {
     const now = getTrackInfo();
-    return { from: now.currentTime || 0, playing: !!now.isPlaying, title: now.title, artist: now.artist,
+    return { from: now.currentTime || 0, playing: !!now.isPlaying, title: now.title, artist: now.artist, rate: now.playbackRate || 1,
       trackUrl: now.trackUrl, mediaSrc: now.mediaSrc, seq: transportSeq, t0: performance.now() };
   }
 
@@ -259,7 +260,7 @@
       const now = read();
       if (done(now)) return 'done';
       if (now.title !== course.title) return 'stale';
-      const expected = course.from + (course.playing ? (performance.now() - course.t0) / 1000 : 0);
+      const expected = course.from + (course.playing ? course.rate * (performance.now() - course.t0) / 1000 : 0);
       if (Math.abs(now.currentTime - expected) > 3) return 'moved';
     }
     return 'timeout';
@@ -311,12 +312,21 @@
     const reachable = media && isFinite(media.duration) && media.duration > 0;
     const duration = reachable ? media.duration : getTrackInfo().duration;
     if (duration > 0) targetSecs = Math.max(0, Math.min(duration, targetSecs));
+    const goal = seekGoal = { target: targetSecs };
+    try {
+      return await seekByRoutes(targetSecs, course, media, reachable);
+    } finally {
+      if (seekGoal === goal) seekGoal = null;
+    }
+  }
+
+  async function seekByRoutes(targetSecs, course, media, reachable) {
     const distance = Math.abs(targetSecs - course.from);
     let drivenAt = course.t0;
     const reached = (now) => {
-      const expected = course.from + (course.playing ? (performance.now() - course.t0) / 1000 : 0);
+      const expected = course.from + (course.playing ? course.rate * (performance.now() - course.t0) / 1000 : 0);
       // A successful seek can resume playing before the first sample; allow only time since this route.
-      const played = course.playing ? (performance.now() - drivenAt) / 1000 : 0;
+      const played = course.playing ? course.rate * (performance.now() - drivenAt) / 1000 : 0;
       const tolerance = Math.min(3, Math.max(0.05, distance / 2));
       return now.title === course.title && now.currentTime > targetSecs - tolerance
         && now.currentTime < targetSecs + played + tolerance
@@ -349,12 +359,28 @@
       reason: isTidal && !reachable && helper !== 'used' ? 'helper' : 'seek' };
   }
 
+  // Where a jump of `delta` seconds goes (1.5.14): from where playback is at this moment. The screen knows only the position
+  // of its last look, up to a second old: at 2x that is up to 2 s of film, so "+30 s" landed 28 to 30 s ahead. While an
+  // earlier jump has not landed yet, its goal is the start, so two quick +30 s taps move 60 s. A jump never lands past the
+  // end: just before it, so the track or film plays out.
+  let seekGoal = null;
+  function jumpTarget(delta) {
+    const media = pickMedia();
+    const reachable = media && isFinite(media.duration) && media.duration > 0;
+    const info = getTrackInfo();
+    const duration = reachable ? media.duration : info.duration;
+    const now = (reachable ? media.currentTime : info.currentTime) || 0;
+    const from = seekGoal && Math.abs(now - seekGoal.target) > 3 ? seekGoal.target : now;
+    return Math.max(0, Math.min(duration > 0 ? duration - 0.25 : Infinity, from + delta));
+  }
+
   // The page's media element that is really playing (1.5.13). A page can hold several: a muted, paused preview or ad
   // video placed before the real player used to take the seek, and its own clock then "confirmed" a jump the music
   // never made. Playing beats paused, audible beats muted, then one with a source and a length, then one already
   // under way; ties keep page order.
   function pickMedia() {
-    const all = document.querySelectorAll ? Array.from(document.querySelectorAll('audio, video')) : [];
+    let all = document.querySelectorAll ? Array.from(document.querySelectorAll('audio, video')) : [];
+    if (!all.length && !isTidal) all = shadowMedia();
     if (all.length < 2) return all[0] || document.querySelector('audio, video');
     let best = null, bestScore = -1;
     for (const m of all) {
@@ -365,6 +391,18 @@
       if (score > bestScore) { best = m; bestScore = score; }
     }
     return best;
+  }
+
+  // A player built as a web component keeps its <video> in an open shadow root, where querySelectorAll does not look
+  // (1.5.14): the film was seen as a film, but Play and the jumps did nothing there.
+  function shadowMedia(root = document, out = []) {
+    if (!root.querySelectorAll) return out;
+    for (const el of root.querySelectorAll('*')) {
+      if (!el.shadowRoot) continue;
+      out.push(...el.shadowRoot.querySelectorAll('audio, video'));
+      shadowMedia(el.shadowRoot, out);
+    }
+    return out;
   }
 
   // Which of the footer's sliders is the timeline (1.5.13). Tidal's footer also has a volume slider; moving that one
@@ -448,7 +486,13 @@
   // Movie mode (1.5.5): is this tab showing a real picture? Audio-only pages, including a <video> whose
   // stream has no frames, stay on the large device buffer. document.hidden is ignored so a background tab
   // that is actually showing video still counts.
-  const observedShadowRoots = new WeakSet();
+  //
+  // The page is watched only while the worker asks about it, which it does every 1.5 s for the one tab the EQ is on
+  // (1.5.14). This script runs on every site, and it used to walk the whole document on every change of every one of them,
+  // EQ on or off: about a fifth of a second of work per second on a page of 10,000 elements that keeps changing (measured).
+  const WATCH_MS = 5000; // without a question for this long, the watch ends
+  let watchUntil = 0;
+  let observedShadowRoots = new WeakSet();
   let videoMutationObserver = null;
 
   function watchVideoRoot(root) {
@@ -464,18 +508,40 @@
   }
 
   function watchShadowRoot(root) {
-    if (!root || observedShadowRoots.has(root)) return;
+    if (!root || !videoMutationObserver || observedShadowRoots.has(root)) return;
     observedShadowRoots.add(root);
     watchVideoRoot(root);
   }
 
-  function collectVideos(root = document, out = []) {
+  function watchPage() {
+    watchUntil = Date.now() + WATCH_MS;
+    if (videoMutationObserver || typeof MutationObserver !== 'function' || !document.documentElement) return;
+    videoMutationObserver = new MutationObserver(onPageChange);
+    watchVideoRoot(document.documentElement);
+  }
+
+  function unwatchPage() {
+    if (videoMutationObserver) videoMutationObserver.disconnect();
+    videoMutationObserver = null;
+    observedShadowRoots = new WeakSet();
+  }
+
+  function onPageChange() {
+    if (Date.now() >= watchUntil) { unwatchPage(); return; }
+    // The changed element need not be the <video> itself: hiding any ancestor hides the picture, and a shadow root is a
+    // separate tree. So any change counts while the worker believes there is a picture, or while the page holds a <video>.
+    if (lastToldVideoState !== 'audio' || document.getElementsByTagName('video').length) scheduleVideoHintCheck();
+  }
+
+  // Every <video> of the page, open shadow roots included; `frames` also collects its <iframe>s.
+  function collectVideos(root = document, out = [], frames = null) {
     if (!root || !root.querySelectorAll) return out;
     root.querySelectorAll('video').forEach((v) => out.push(v));
+    if (frames) root.querySelectorAll('iframe').forEach((f) => frames.push(f));
     root.querySelectorAll('*').forEach((el) => {
       if (el.shadowRoot) {
         watchShadowRoot(el.shadowRoot);
-        collectVideos(el.shadowRoot, out);
+        collectVideos(el.shadowRoot, out, frames);
       }
     });
     return out;
@@ -538,31 +604,49 @@
       return false;
     };
 
-    for (const v of collectVideos(document)) {
+    const frames = [];
+    const videos = collectVideos(document, [], frames);
+    // A video nobody has started, or that has run out, is not the film while something else on the page is being heard
+    // (1.5.14): music beside a loaded trailer stays on the music buffer. On its own a film waiting at 0:00 still counts, so
+    // the switch happens before it starts.
+    const waiting = (v) => v.ended || (v.paused && !(v.currentTime > 0));
+    const heardElsewhere = (v) => [...(document.querySelectorAll ? document.querySelectorAll('audio') : []), ...videos]
+      .some((m) => m !== v && !m.paused && !m.ended && !m.muted && m.volume > 0);
+
+    for (const v of videos) {
       if (!isElementVisiblyRendered(v)) continue;
       if (v.videoWidth > 0 && v.videoHeight > 0) {
         const r = v.getBoundingClientRect();
         const decorative = v.muted && v.loop && !v.controls && v.duration > 0 && v.duration <= 20;
         if (decorative && !(r.width >= 320 && r.height >= 180 && !audioPlaying())) continue;
+        if (waiting(v) && heardElsewhere(v)) continue;
         return { state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight };
       }
       noteLoading(v);
     }
 
-    if (sawLoadingVideo) return { state: 'unknown', videoWidth: 0, videoHeight: 0 };
-    return { state: 'audio', videoWidth: 0, videoHeight: 0 };
+    // No picture in the page itself. If it holds frames big enough for a player, the worker looks inside them (1.5.14).
+    // Tidal has no such player, so its tab never pays for that.
+    const players = isTidal ? 0 : frames.filter((f) => {
+      const r = f.getBoundingClientRect();
+      return r.width >= 320 && r.height >= 180 && isElementVisiblyRendered(f);
+    }).length;
+    return { state: sawLoadingVideo ? 'unknown' : 'audio', videoWidth: 0, videoHeight: 0, ...(players ? { frames: players } : {}) };
   }
 
-  let lastPushedVideoState = null;
+  // A change is looked at once, 250 ms after the first sign of it, however many more follow (1.5.14). The wait used to
+  // start again with every change, so a page that changes more than four times a second (a player's progress bar) never
+  // got to it. The worker is told only what it does not know from its last question.
+  let lastToldVideoState = null;
   let videoHintTimer = null;
   function scheduleVideoHintCheck() {
-    clearTimeout(videoHintTimer);
+    if (videoHintTimer || Date.now() >= watchUntil) return;
     videoHintTimer = setTimeout(() => {
       videoHintTimer = null;
       let det;
       try { det = detectVideoState(); } catch (_) { return; }
-      if (!det || det.state === lastPushedVideoState) return;
-      lastPushedVideoState = det.state;
+      if (!det || det.state === lastToldVideoState) return;
+      lastToldVideoState = det.state;
       try {
         const p = chrome.runtime.sendMessage({ type: 'VIDEO_STATE_HINT', state: det.state, videoWidth: det.videoWidth, videoHeight: det.videoHeight });
         if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -570,33 +654,8 @@
     }, 250);
   }
 
-  function mutationTouchesVideo(records) {
-    for (const rec of records || []) {
-      const nodes = [];
-      if (rec.target) nodes.push(rec.target);
-      rec.addedNodes && rec.addedNodes.forEach((n) => nodes.push(n));
-      rec.removedNodes && rec.removedNodes.forEach((n) => nodes.push(n));
-      for (const n of nodes) {
-        if (!n || n.nodeType !== 1) continue;
-        if (n.tagName === 'VIDEO' || (n.querySelector && n.querySelector('video'))) return true;
-      }
-    }
-    return false;
-  }
-
   for (const type of ['loadedmetadata', 'loadeddata', 'play', 'emptied', 'resize', 'enterpictureinpicture', 'leavepictureinpicture', 'fullscreenchange']) {
     document.addEventListener(type, scheduleVideoHintCheck, { capture: true, passive: true });
-  }
-  if (typeof MutationObserver === 'function' && document.documentElement) {
-    videoMutationObserver = new MutationObserver((records) => {
-      let hasVideo = false;
-      try { hasVideo = collectVideos().length > 0; } catch (_) {}
-      // Ancestor attribute changes never name the <video>. An open shadow root is a separate tree.
-      // Either one still has to schedule a check when a video is on the page or we have already reported one.
-      if (mutationTouchesVideo(records) || lastPushedVideoState !== null || hasVideo) scheduleVideoHintCheck();
-    });
-    watchVideoRoot(document.documentElement);
-    try { collectVideos(); } catch (_) {}
   }
 
   // 4. Message dispatcher
@@ -622,16 +681,21 @@
         toggleFavorite().then(sendResponse);
         return true;
       case 'SEEK_AUDIO':
-        seekAudio(message.time).then((r) => sendResponse({ ...getTrackInfo(), success: r.status === 'confirmed', ...r }))
+        // `delta` is the button that was pressed; `time` is where the screen thought that leads (an older screen sends only this).
+        seekAudio(Number.isFinite(message.delta) ? jumpTarget(message.delta) : message.time).then((r) => sendResponse({ ...getTrackInfo(), success: r.status === 'confirmed', ...r }))
           .catch(() => sendResponse({ success: false, status: 'exhausted', seeked: false, reason: 'seek' }));
         return true;
       case 'SET_VOLUME':
         setMediaVolume(message.volume);
         sendResponse({ success: true, volume: message.volume });
         return true;
-      case 'GET_VIDEO_STATE':
-        sendResponse(detectVideoState());
+      case 'GET_VIDEO_STATE': {
+        watchPage();
+        const det = detectVideoState();
+        lastToldVideoState = det.state;
+        sendResponse(det);
         return true;
+      }
     }
   });
 })();

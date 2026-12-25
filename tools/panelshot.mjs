@@ -10,6 +10,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSilent } from '../tests/browser/silent.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
@@ -31,11 +32,12 @@ const context = await chromium.launchPersistentContext(profile, {
   headless: true,
   ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
   args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--allowlisted-extension-id=${EXT_ID}`,
-    '--mute-audio', '--disable-audio-output', '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--no-first-run', '--no-default-browser-check'],
+    '--disable-audio-output', '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--no-first-run', '--no-default-browser-check'],
   viewport: { width, height },
   deviceScaleFactor: 2
 });
 try {
+  assertSilent(profile);
   const page = await context.newPage();
   await page.goto(`chrome-extension://${EXT_ID}/popup.html?panel=1`);
   await page.waitForTimeout(1500);

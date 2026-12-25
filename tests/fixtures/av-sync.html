@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Synthetic A/V Sync Clip</title></head>
+<body style="margin:0;background:#111">
+  <!-- Test-only page for tests/browser/av-sync-check.mjs. The clip is generated per run (never a real film): a dark
+       picture that flashes white on the frame in which a 1 kHz tone burst starts, picture and sound cut from one clock. -->
+  <video id="v" width="640" height="360" playsinline preload="auto"></video>
+  <script>
+    const v = document.getElementById('v');
+    const q = new URLSearchParams(location.search);
+    v.src = q.get('src') || '/av-sync-clip.mp4';
+    const S = window.avs = { frames: [], clock: [], luma: [], on: false, readLuma: false, timer: null, raf: 0, rafFrom: 0 };
+
+    // The silent test browser has no display, and its compositor only ticks when something asks for frames; without
+    // this loop the video was presented about 6 times a second. A loop of empty animation frames keeps it ticking at
+    // its display rate, as a visible window on a real screen does. It draws nothing and does not touch the media clock.
+    (function tick() { if (S.on) S.raf++; requestAnimationFrame(tick); })();
+
+    // Picture timeline: one row per frame the compositor showed. mediaTime is the frame's own timestamp in the file;
+    // expectedDisplayTime is when Chrome expects it on the glass (this page's performance.now() clock).
+    const c = document.createElement('canvas'); c.width = c.height = 4;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    function onFrame(now, md) {
+      if (S.on) {
+        S.frames.push([now, md.mediaTime, md.expectedDisplayTime, md.presentationTime, md.presentedFrames]);
+        if (S.readLuma) {
+          g.drawImage(v, v.videoWidth / 2 - 2, v.videoHeight / 2 - 2, 4, 4, 0, 0, 4, 4);
+          S.luma.push([md.mediaTime, g.getImageData(1, 1, 1, 1).data[0]]);
+        }
+      }
+      v.requestVideoFrameCallback(onFrame);
+    }
+    v.requestVideoFrameCallback(onFrame);
+
+    // Media clock, read a second way: the element's currentTime against performance.now().
+    function sample() {
+      const t0 = performance.now(), ct = v.currentTime, t1 = performance.now();
+      S.clock.push([t0, ct, t1]);
+    }
+
+    S.begin = async ({ rate = 1, from = 0, luma = false } = {}) => {
+      v.pause();
+      clearInterval(S.timer);
+      S.frames = []; S.clock = []; S.luma = []; S.readLuma = !!luma; S.raf = 0;
+      v.playbackRate = rate;
+      if (Math.abs(v.currentTime - from) > 0.0005) {
+        await new Promise((r) => { v.addEventListener('seeked', r, { once: true }); v.currentTime = from; });
+      }
+      S.on = true; S.rafFrom = performance.now();
+      S.timer = setInterval(sample, 8);
+      await v.play();
+      return { started: performance.now(), origin: performance.timeOrigin, rate: v.playbackRate, preservesPitch: v.preservesPitch, visibility: document.visibilityState };
+    };
+    S.end = () => {
+      v.pause();
+      S.on = false;
+      clearInterval(S.timer);
+      const tickHz = S.raf / ((performance.now() - S.rafFrom) / 1000);
+      const pq = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+      return {
+        origin: performance.timeOrigin, frames: S.frames, clock: S.clock, luma: S.luma, currentTime: v.currentTime, tickHz,
+        quality: pq ? { total: pq.totalVideoFrames, dropped: pq.droppedVideoFrames } : null,
+        video: { w: v.videoWidth, h: v.videoHeight, duration: v.duration, error: v.error ? v.error.message : null }
+      };
+    };
+
+    // How fast the compositor is ticking right now (animation frames per second over `ms`).
+    S.ticks = (ms = 1500) => new Promise((r) => {
+      let n = 0, stop = false; const t0 = performance.now();
+      (function f() { if (stop) return; n++; requestAnimationFrame(f); })();
+      setTimeout(() => { stop = true; r(n / ((performance.now() - t0) / 1000)); }, ms);
+    });
+
+    // Where this page's performance clock sits against the computer's clock, read at the instants Date.now() ticks over.
+    // The smallest (timeOrigin + performance.now()) - Date.now() seen at a tick is the clock offset; the harness compares
+    // it with the same reading taken in the extension's engine document to bound the error of aligning the two clocks.
+    S.calib = (ticks = 40) => {
+      const out = [];
+      for (let i = 0; i < ticks; i++) {
+        const d0 = Date.now(); let d1;
+        do { d1 = Date.now(); } while (d1 === d0);
+        out.push(performance.timeOrigin + performance.now() - d1);
+      }
+      return { origin: performance.timeOrigin, edges: out, isolated: self.crossOriginIsolated };
+    };
+
+    // The clip's picture as Chrome shows it, paused: the brightness of the frame Chrome puts up for each film time.
+    S.flashAt = async (times) => {
+      const out = [];
+      v.pause();
+      for (const t of times) {
+        await new Promise((r) => { v.addEventListener('seeked', r, { once: true }); v.currentTime = t; });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        g.drawImage(v, v.videoWidth / 2 - 2, v.videoHeight / 2 - 2, 4, 4, 0, 0, 4, 4);
+        out.push(g.getImageData(1, 1, 1, 1).data[0]);
+      }
+      return out;
+    };
+
+    // The clip's sound as Chrome decodes it: the sample at which each burst starts (first |x| >= 0.03 after 50 ms of quiet).
+    S.checkAudio = async () => {
+      const buf = await (await fetch(v.src)).arrayBuffer();
+      const ctx = new OfflineAudioContext(1, 1, 48000);
+      const a = await ctx.decodeAudioData(buf);
+      const x = a.getChannelData(0), fs = a.sampleRate, quiet = Math.round(0.05 * fs);
+      const onsets = []; let below = quiet;
+      for (let i = 0; i < x.length; i++) {
+        if (Math.abs(x[i]) >= 0.03) { if (below >= quiet) onsets.push(i); below = 0; } else below++;
+      }
+      return { rate: fs, length: x.length, onsets };
+    };
+  </script>
+</body></html>

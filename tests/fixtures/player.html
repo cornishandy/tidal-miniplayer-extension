@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Synthetic Player</title></head>
+<body style="margin:0;background:#111">
+  <!-- Test-only player for tests/browser/film-tabs.mjs. The clip is generated per run, never a real film.
+       ?play=1 starts it  &muted=1 without sound  &rate=2 its speed  &music=1 a tone beside it  &busy=1 a bar that never rests
+       &shadow=1 the player is a web component with an open shadow root -->
+  <div id="bar" style="height:4px;background:#0af;width:0"></div>
+  <script>
+    const q = new URLSearchParams(location.search);
+    const v = window.film = document.createElement('video');
+    v.width = 640; v.height = 360; v.controls = true; v.playsInline = true; v.preload = 'auto';
+    v.muted = q.get('muted') === '1';
+    v.src = '/film.mp4';
+    if (q.get('shadow')) {
+      const host = document.createElement('div');
+      host.attachShadow({ mode: 'open' }).append(v);
+      document.body.append(host);
+    } else document.body.append(v);
+    v.playbackRate = v.defaultPlaybackRate = +(q.get('rate') || 1);
+    if (q.get('play')) v.play();
+    if (q.get('music')) { const a = new Audio('/tone.wav'); a.loop = true; document.body.append(a); a.play(); window.music = a; }
+    let w = 0;
+    if (q.get('busy')) setInterval(() => { document.getElementById('bar').style.width = `${(w = (w + 1) % 100)}%`; }, 40);
+    // Where the film was, and how far each jump moved it. While a jump is still landing the film stands still, so the next
+    // one is measured from where the first was going.
+    let last = [0, 0], landing = false;
+    window.jumps = [];
+    const look = () => { last = [performance.now(), v.currentTime]; };
+    setInterval(() => { if (!v.seeking && !landing) look(); }, 4);
+    v.addEventListener('seeking', () => {
+      const from = last[1] + (v.paused || landing ? 0 : v.playbackRate * (performance.now() - last[0]) / 1000);
+      window.jumps.push(+(v.currentTime - from).toFixed(3));
+      landing = true;
+      look();
+    });
+    v.addEventListener('seeked', () => { landing = false; look(); });
+  </script>
+</body></html>

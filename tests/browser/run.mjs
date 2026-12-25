@@ -6,7 +6,8 @@
 //     (including Tidal) can be contacted. The fake Tidal page is served as https://tidal.com:<port> from this
 //     machine (tidal.com maps to 127.0.0.1; a throwaway self-signed certificate made per run, accepted by this
 //     test browser only), so the Tidal-only page-world script of 1.5.3 runs on it exactly as shipped.
-//   * --mute-audio plus --disable-audio-output: the synthetic tone never reaches speakers/headphones.
+//   * --disable-audio-output: Chrome opens no output device, so the synthetic tone never reaches speakers/headphones.
+//     silent.mjs proves the flag is on the running browser before anything plays (and says why --mute-audio cannot help).
 //   * Only synthetic fixtures (generated sine tones, fake Tidal DOM) are used.
 //
 // Usage: node browser/run.mjs <unpackedDir> [--label name]
@@ -20,6 +21,7 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSilent } from './silent.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extDir = realpathSync(resolve(process.argv[2] || join(here, '../../build/unpacked')));
@@ -118,6 +120,7 @@ const context = await chromium.launchPersistentContext(profile, {
   ],
   viewport: { width: 1000, height: 800 }
 });
+assertSilent(profile);
 
 const results = [];
 // Every request made by pages and extension documents during the run (privacy check at the end).
@@ -1948,7 +1951,7 @@ try {
   }));
   const restartWorker = () => sw.evaluate(async () => {
     capturedTabId = null;
-    movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioStreak: 0 };
+    movieState = { captureSessionId: 0, tabId: null, effective: false, override: null, detected: false, audioSince: 0 };
     movieStateHydrated = false;
     movieStateHydrating = null;
     stopMovieWatchTimer();
