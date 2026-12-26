@@ -5,26 +5,17 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright-core';
-import { assertSilent } from './silent.mjs';
+import { defaultResultsDir, launchSilentContext } from './lib.mjs';
 
-const results = fileURLToPath(new URL('../results/bass-modes/', import.meta.url));
+const results = defaultResultsDir('bass-modes');
 mkdirSync(results, { recursive: true });
-const chrome = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
 
 async function render(dir, baseline) {
   const ext = realpathSync(dir);
   const temp = mkdtempSync(join(tmpdir(), 'bass-modes-'));
   let browser;
   try {
-    browser = await chromium.launchPersistentContext(temp, {
-      executablePath: chrome, headless: true, ignoreDefaultArgs: ['--disable-extensions'],
-      args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`,
-        '--mute-audio', '--disable-audio-output', '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server']
-    });
-    assertSilent(temp);
+    browser = await launchSilentContext(temp, { extDir: ext });
     const sw = browser.serviceWorkers()[0] || await browser.waitForEvent('serviceworker', { timeout: 15000 });
     const url = name => new URL(name, sw.url()).href;
     const page = await browser.newPage();

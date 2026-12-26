@@ -16,6 +16,14 @@ const before = (f) => execFileSync('git', ['show', `febabc2:${f}`], { cwd: root,
 function load(source, fs = 96000) {
   const registry = {};
   const posted = [];
+  const AudioWorkletProcessor = class { constructor() { this.port = { postMessage: (m) => posted.push(m) }; } };
+  const registerProcessor = (name, cls) => { registry[name] = cls; };
+  new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor', source)(fs, AudioWorkletProcessor, registerProcessor);
+  return { registry, posted };
+}
+function loadVm(source, fs = 96000) {
+  const registry = {};
+  const posted = [];
   const ctx = vm.createContext({
     sampleRate: fs, Math, Float32Array, Float64Array, Int32Array, Infinity,
     AudioWorkletProcessor: class { constructor() { this.port = { postMessage: (m) => posted.push(m) }; } },
@@ -24,14 +32,43 @@ function load(source, fs = 96000) {
   vm.runInContext(source, ctx);
   return { registry, posted, ctx };
 }
-const chord = (fs, i, ch) => { let s = 0; for (const f of [130.81, 164.81, 196, 261.63, 523.25]) s += 0.12 * Math.sin(2 * Math.PI * f * i / fs + ch); return s; };
+const CHORD_FREQS = [130.81, 164.81, 196, 261.63, 523.25];
+const chordCache = new Map();
+function getChordBuffers(fs, length) {
+  let cached = chordCache.get(fs);
+  if (!cached || cached[0].length < length) {
+    const oldLen = cached ? cached[0].length : 0;
+    const L = new Float64Array(length), R = new Float64Array(length);
+    if (cached) { L.set(cached[0]); R.set(cached[1]); }
+    for (let i = oldLen; i < length; i++) {
+      let sL = 0, sR = 0;
+      for (const f of CHORD_FREQS) {
+        const ph = 2 * Math.PI * f * i / fs;
+        sL += 0.12 * Math.sin(ph);
+        sR += 0.12 * Math.sin(ph + 1);
+      }
+      L[i] = sL; R[i] = sR;
+    }
+    cached = [L, R];
+    chordCache.set(fs, cached);
+  }
+  return cached;
+}
 function run(proc, blocks, { fs = 96000, st = () => 0, gain = 1, start = 0 } = {}) {
+  const [cL, cR] = getChordBuffers(fs, start + blocks * 128);
   const out = [];
   const inp = [[new Float32Array(128), new Float32Array(128)]];
   const o = [[new Float32Array(128), new Float32Array(128)]];
+  const stBuf = new Float32Array(1);
+  const params = { semitones: stBuf };
   for (let b = 0; b < blocks; b++) {
-    for (let c = 0; c < 2; c++) for (let n = 0; n < 128; n++) inp[0][c][n] = gain * chord(fs, start + b * 128 + n, c);
-    proc.process(inp, o, { semitones: new Float32Array([st(b)]) });
+    const off = start + b * 128;
+    for (let n = 0; n < 128; n++) {
+      inp[0][0][n] = gain * cL[off + n];
+      inp[0][1][n] = gain * cR[off + n];
+    }
+    stBuf[0] = st(b);
+    proc.process(inp, o, params);
     out.push(Float32Array.from(o[0][0]), Float32Array.from(o[0][1]));
   }
   return out;
@@ -46,14 +83,15 @@ test('engine: bigger device buffer, pitch gated on primed', () => {
 });
 
 test('look-ahead limiter: no hang after 2^31 samples, and the same samples as 1.5.1', () => {
-  const now = load(read('dynamics.worklet.js'));
-  const proc = new now.registry['lookahead-limiter']();
+  const nowVm = loadVm(read('dynamics.worklet.js'));
+  const proc = new nowVm.registry['lookahead-limiter']();
   proc.n = 2 ** 31 - 4096; // 6.2 hours of audio at 96 kHz, minus a moment
-  now.ctx.proc = proc;
-  now.ctx.inp = [[new Float32Array(128).fill(0.1), new Float32Array(128).fill(0.1)]];
-  now.ctx.out = [[new Float32Array(128), new Float32Array(128)]];
-  assert.doesNotThrow(() => vm.runInContext('for (let b = 0; b < 80; b++) proc.process(inp, out)', now.ctx, { timeout: 1500 }), 'the limiter hangs when its sample counter passes 2^31');
+  nowVm.ctx.proc = proc;
+  nowVm.ctx.inp = [[new Float32Array(128).fill(0.1), new Float32Array(128).fill(0.1)]];
+  nowVm.ctx.out = [[new Float32Array(128), new Float32Array(128)]];
+  assert.doesNotThrow(() => vm.runInContext('for (let b = 0; b < 80; b++) proc.process(inp, out)', nowVm.ctx, { timeout: 1500 }), 'the limiter hangs when its sample counter passes 2^31');
   // Loud enough to limit: identical output to the 1.5.1 code over 2 s.
+  const now = load(read('dynamics.worklet.js'));
   const old = load(before('dynamics.worklet.js'));
   const a = run(new old.registry['lookahead-limiter'](), 1500, { gain: 1.6 });
   const b = run(new now.registry['lookahead-limiter'](), 1500, { gain: 1.6 });

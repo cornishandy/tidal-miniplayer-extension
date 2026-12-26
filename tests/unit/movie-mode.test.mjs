@@ -378,12 +378,20 @@ function loadBackground() {
   const session = {};
   const log = [];            // what happened in which order: page questions, frame looks, the engine's page
   let sessionWrites = 0;
+  let localWrites = 0;
   let frames = {};           // frameId -> what filmInFrame returns there; a missing id refuses, as Chrome does
   let onUpdated = null;
+  let onRemoved = null;
+  let onWindowRemoved = null;
   // owner: the capture session the engine runs for (1.5.13); a STOP naming another session leaves it alone, as offscreen.js does.
   const engine = { starts: [], sets: [], stops: 0, stopMsgs: [], broadcasts: [], capturing: false, movieMode: false, nextStart: null, nextSet: null, holdStart: false, holdStop: false, holdStatusAfter: 0,
     owner: null, refuseStop: false, silentStop: false, closeFails: false, closes: 0 };
-  const badge = { text: '', color: null, history: [] };
+  const badge = { text: '', color: null, title: '', history: [], colorHistory: [], titleHistory: [] };
+  const sidePanelOpens = [];
+  const windowCreates = [];
+  const windowRemoves = [];
+  let sidePanelFail = false;
+  let windowRemoveFail = false;
   let onCommand = null;
   let streamError = null;
   const startHolds = [];
@@ -392,6 +400,8 @@ function loadBackground() {
   let statusCalls = 0;
   let sessionSetHoldsLeft = 0;
   const sessionSetHolds = [];
+  let localGetHoldsLeft = 0;
+  const localGetHolds = [];
   let holdStream = false;
   const streamHolds = [];
   let holdProbe = false;
@@ -403,9 +413,17 @@ function loadBackground() {
   let onMessage = null;
   let ops = 0;
   const area = (bag) => ({
-    get: (keys) => Promise.resolve(pick(bag, keys)),
+    get: (keys) => {
+      const reply = () => Promise.resolve(pick(bag, keys));
+      if (bag === local && localGetHoldsLeft > 0) {
+        localGetHoldsLeft--;
+        return new Promise((resolve) => localGetHolds.push(() => resolve(reply())));
+      }
+      return reply();
+    },
     set: (obj) => {
       if (bag === session) sessionWrites++;
+      if (bag === local) localWrites++;
       const apply = () => { Object.assign(bag, obj); return Promise.resolve(); };
       if (bag === session && sessionSetHoldsLeft > 0) {
         sessionSetHoldsLeft--;
@@ -433,7 +451,7 @@ function loadBackground() {
         if (msg && msg.target === 'offscreen') {
           if (msg.type === 'GET_AUDIO_STATUS') {
             statusCalls++;
-            const snap = { isCapturing: engine.capturing, movieMode: engine.movieMode, latencyHint: engine.movieMode ? 'interactive' : 'playback', baseLatency: engine.capturing ? (engine.movieMode ? 0.005 : 0.02) : null };
+            const snap = { isCapturing: engine.capturing, movieMode: engine.movieMode, sessionId: engine.owner ?? null, latencyHint: engine.movieMode ? 'interactive' : 'playback', baseLatency: engine.capturing ? (engine.movieMode ? 0.005 : 0.02) : null };
             if (engine.holdStatusAfter && statusCalls >= engine.holdStatusAfter) {
               return new Promise((resolve) => { statusHolds.push(() => { finish(snap); resolve(snap); }); });
             }
@@ -472,10 +490,14 @@ function loadBackground() {
     storage: { local: area(local), session: area(session) },
     action: { onClicked: { addListener() {} }, setPopup: async () => {}, getPopup: async () => 'popup.html',
       setBadgeText: async ({ text }) => { badge.text = text; badge.history.push(text); },
-      setBadgeBackgroundColor: async ({ color }) => { badge.color = color; } },
-    sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
+      setBadgeBackgroundColor: async ({ color }) => { badge.color = color; badge.colorHistory.push(color); },
+      setTitle: async ({ title }) => { badge.title = title; badge.titleHistory.push(title); } },
+    sidePanel: { setPanelBehavior: async () => {}, open: (arg) => {
+      sidePanelOpens.push(arg);
+      return sidePanelFail ? Promise.reject(new Error('sidePanel unavailable')) : Promise.resolve();
+    } },
     tabs: {
-      onRemoved: { addListener() {} },
+      onRemoved: { addListener(fn) { onRemoved = fn; } },
       onUpdated: { addListener(fn) { onUpdated = fn; } },
       query: async () => tabs.map((t) => ({ ...t })),
       get: async (id) => tabs.find((t) => t.id === id) || null,
@@ -509,7 +531,14 @@ function loadBackground() {
       for (const id of ids) if (!(id in frames)) throw new Error(`No frame with id ${id} in tab with id ${target.tabId}.`);
       return ids.map((frameId) => ({ frameId, result: typeof frames[frameId] === 'function' ? frames[frameId](args[0]) : frames[frameId] }));
     } },
-    windows: { getLastFocused: async () => ({ id: 1 }), create: async () => ({ id: 2 }), update: async () => {}, remove: async () => {} }
+    windows: {
+      onRemoved: { addListener(fn) { onWindowRemoved = fn; } },
+      get: async (id) => ({ id, type: id === 1 ? 'normal' : 'popup' }),
+      getLastFocused: async () => ({ id: 1 }),
+      create: async (opts) => { const w = { id: 2 + windowCreates.length, opts }; windowCreates.push(w); return w; },
+      update: async () => {},
+      remove: async (id) => { windowRemoves.push(id); if (windowRemoveFail) throw new Error('window already closed'); }
+    }
   };
   const sandbox = {
     console, Math, Number, Object, Array, Error, String, Boolean, Date: { now: () => clock.now }, Promise, isFinite, Infinity, Map, Set,
@@ -519,17 +548,21 @@ function loadBackground() {
   vm.createContext(sandbox);
   vm.runInContext(read('background.js') + `
     globalThis.__movieTest = () => ({
-      capturedTabId, bgCaptureGen, movieWatchTimer, movieStateHydrated,
+      capturedTabId, capturedTabTitle, bgCaptureGen, movieWatchTimer, movieStateHydrated, fallbackWindowId,
+      reinjectedTabs: [...reinjectedTabs.entries()],
+      frameWatch: { ...frameWatch },
       movieState: {
         captureSessionId: movieState.captureSessionId, tabId: movieState.tabId,
         effective: movieState.effective, override: movieState.override,
         detected: movieState.detected, audioSince: movieState.audioSince
       }
     });
+    globalThis.__markReinjected = (tabId, count = 1) => { reinjectedTabs.set(tabId, count); };
     globalThis.__resetHydration = (next) => {
       movieStateHydrated = false;
       movieStateHydrating = null;
       capturedTabId = null;
+      capturedTabTitle = null;
       if (next && typeof next === 'object') {
         movieState = {
           captureSessionId: next.captureSessionId || 0,
@@ -553,14 +586,22 @@ function loadBackground() {
   }
   return {
     sandbox, timers, engine, local, session, tabs, videoByTab, send, onMessage, badge, clock, log,
+    sidePanelOpens, windowCreates, windowRemoves,
+    setSidePanelFail(v) { sidePanelFail = v; },
+    setWindowRemoveFail(v) { windowRemoveFail = v; },
     tabUpdated: (tabId, change) => onUpdated(tabId, change),
+    tabRemoved: (tabId) => onRemoved(tabId),
+    windowRemoved: (winId) => onWindowRemoved(winId),
     setFrames(v) { frames = v; },
     sessionWrites: () => sessionWrites,
-    command: (name) => onCommand(name),
+    localWrites: () => localWrites,
+    statusCalls: () => statusCalls,
+    command: (name, tab) => onCommand(name, tab),
     failNextStream(message) { streamError = message; },
     ops: () => ops,
-    startHolds, stopHolds, streamHolds, probeHolds, statusHolds, sessionSetHolds,
+    startHolds, stopHolds, streamHolds, probeHolds, statusHolds, sessionSetHolds, localGetHolds,
     holdNextSessionSet() { sessionSetHoldsLeft++; },
+    holdNextLocalGet() { localGetHoldsLeft++; },
     setOffscreen(v) { offscreenOpen = v; },
     setHoldStream(v) { holdStream = v; },
     setHoldProbe(v) { holdProbe = v; },
@@ -787,7 +828,7 @@ test('background: Stop during wake recovery does not resurrect the session', asy
   bg.setOffscreen(true);
   bg.engine.capturing = true;
   bg.engine.movieMode = true;
-  bg.engine.holdStatusAfter = 2;
+  bg.engine.holdStatusAfter = 1;
   bg.sandbox.__resetHydration();
   const pending = bg.sandbox.recoverCaptureSessionOnWake();
   await until(() => bg.statusHolds.length === 1, 'wake status');
@@ -1654,4 +1695,272 @@ test('an idle embedded trailer gives up Movie mode when music starts in another 
     }
     assert.equal(snap(bg).effective, false);
   }
+});
+
+// ---------- Release A: MV3 runtime & lifecycle hardening ----------
+
+test('background: handleSetMovieMode after offscreen death clears dead session instead of failing', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  await capture(bg, 7);
+  assert.ok(snap(bg).captureSessionId > 0);
+  // Offscreen document dies while worker stays awake: captureSessionId is still non-zero in memory.
+  bg.setOffscreen(false);
+  bg.engine.capturing = false;
+  const toggled = await bg.send({ type: 'SET_MOVIE_MODE', toggle: true });
+  assert.equal(toggled.success, true, toggled.error);
+  assert.equal(snap(bg).captureSessionId, 0);
+  assert.equal(bg.state().capturedTabId, null);
+  assert.equal(toggled.movieMode, true);
+  assert.equal(toggled.movieOverride, true);
+  // Explicit off/auto while idle still work cleanly.
+  const off = await bg.send({ type: 'SET_MOVIE_MODE', movieMode: false });
+  assert.equal(off.success, true);
+  assert.equal(off.movieOverride, false);
+});
+
+test('background: getActualCaptureStatus clears stale storage capturedTabId on restart and skips clean writes', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  // Clean storage: checking status must not write.
+  const writesBefore = bg.localWrites();
+  const idle = await bg.sandbox.getActualCaptureStatus();
+  assert.equal(idle.isCapturing, false);
+  assert.equal(bg.localWrites(), writesBefore);
+  // Simulate Chrome restart: in-memory capturedTabId is null, offscreen is closed, storage still has stale tab id.
+  bg.local.capturedTabId = 42;
+  bg.local.isAudioCapturing = true;
+  const afterRestart = await bg.sandbox.getActualCaptureStatus();
+  assert.equal(afterRestart.isCapturing, false);
+  assert.equal(bg.local.capturedTabId, null);
+  assert.equal(bg.local.isAudioCapturing, false);
+  assert.equal(bg.localWrites(), writesBefore + 1);
+  // Second check now sees clean { capturedTabId: null, isAudioCapturing: false } and skips writing.
+  await bg.sandbox.getActualCaptureStatus();
+  assert.equal(bg.localWrites(), writesBefore + 1);
+});
+
+test('background: setCaptureBadge deduplicates identical states and resets cache after flashBadgeAlert', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  const afterBoot = bg.badge.history.length;
+  // Calling setCaptureBadge(false) repeatedly emits zero extra chrome.action IPCs.
+  for (let i = 0; i < 5; i++) bg.sandbox.setCaptureBadge(false);
+  assert.equal(bg.badge.history.length, afterBoot);
+  assert.equal(bg.badge.colorHistory.length, afterBoot);
+  assert.equal(bg.badge.titleHistory.length, afterBoot);
+  // Transitioning to ON writes once; repeating ON writes zero more times.
+  bg.sandbox.setCaptureBadge(true);
+  assert.equal(bg.badge.text, 'ON');
+  assert.equal(bg.badge.history.length, afterBoot + 1);
+  for (let i = 0; i < 5; i++) bg.sandbox.setCaptureBadge(true);
+  assert.equal(bg.badge.history.length, afterBoot + 1);
+  // flashBadgeAlert resets cache so expiring the alert restores ON, and repeats stay deduplicated.
+  bg.sandbox.flashBadgeAlert('Test alert');
+  assert.equal(bg.badge.text, '!');
+  assert.equal(bg.badge.title, 'Test alert');
+  const beforeRestore = bg.badge.history.length;
+  bg.timers.fire();
+  assert.equal(bg.badge.text, 'ON');
+  assert.equal(bg.badge.history.length, beforeRestore + 1);
+  bg.sandbox.setCaptureBadge(true);
+  assert.equal(bg.badge.history.length, beforeRestore + 1);
+});
+
+test('background: recoverCaptureSessionOnWake makes one status call and adopts engine.sessionId', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.local.capturedTabId = 7;
+  bg.local.isAudioCapturing = true;
+  bg.setOffscreen(true);
+  bg.engine.capturing = true;
+  bg.engine.movieMode = true;
+  bg.engine.owner = 777888;
+  bg.sandbox.__resetHydration();
+  const callsBefore = bg.statusCalls();
+  await bg.sandbox.recoverCaptureSessionOnWake();
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(bg.statusCalls() - callsBefore, 1, 'no duplicate GET_AUDIO_STATUS call');
+  assert.equal(snap(bg).captureSessionId, 777888);
+  assert.equal(bg.state().capturedTabTitle, 'Audio tab');
+});
+
+test('background: startAudioCapture reads fresh storage params after probe and normalises with engineParams', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  bg.local.currentParams = { bass: 3, hpf: 30, mid: 0, high: 0, gain: 1, autoBalance: true, stageBypass: { eq: true } };
+  bg.setHoldProbe(true);
+  const starting = bg.send({ type: 'START_CAPTURE_FOR_TAB', tabId: 7 });
+  await until(() => bg.probeHolds.length === 1, 'probe held');
+  // User drags Bass and flips dynamics while capture startup is probing the tab.
+  bg.local.currentParams = { bass: 12, hpf: 40, mid: 2, high: 1, gain: 1.1, autoBalance: true };
+  bg.local.dynamics = { leveler: 'bass', match: true, limiter: 'lookahead', ceiling: 'warm' };
+  bg.probeHolds.shift()();
+  const res = await starting;
+  bg.sandbox.stopMovieWatchTimer();
+  assert.equal(res.success, true, res.error);
+  const sent = plain(bg.engine.starts.at(-1));
+  assert.equal(sent.params.bass, 12);
+  assert.equal(sent.params.bypass, false);
+  assert.equal(sent.params.semitones, 0);
+  assert.deepEqual(sent.params.stageBypass, { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false });
+  assert.deepEqual(sent.dynamics, { leveler: 'bass', match: true, limiter: 'lookahead', ceiling: 'warm' });
+  const bcast = bg.engine.broadcasts.filter((m) => m && m.type === 'AUDIO_STATE_CHANGED').at(-1);
+  assert.equal(bcast.isCapturing, true);
+  assert.equal(bcast.capturedTabTitle, 'Audio tab');
+});
+
+test('background: tabs.onRemoved prunes maps without clobbering in-flight capture; tabs.onUpdated filters and coalesces polls', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  // Seed reinjectedTabs & frameWatch for tab 9, then close tab 9 while a new start claims tab 7 across await.
+  bg.sandbox.__markReinjected(9, 2);
+  bg.sandbox.searchFramesAgain(9);
+  bg.local.capturedTabId = 9;
+  bg.holdNextLocalGet();
+  const removing = bg.tabRemoved(9);
+  await until(() => bg.localGetHolds.length === 1, 'onRemoved storage get');
+  await capture(bg, 7);
+  bg.localGetHolds.shift()();
+  await removing;
+  assert.equal(bg.state().capturedTabId, 7, 'in-flight capture must not be clobbered by stale onRemoved');
+  assert.equal(bg.state().reinjectedTabs.some(([id]) => id === 9), false);
+  assert.notEqual(bg.state().frameWatch.tabId, 9);
+
+  // tabs.onUpdated updates capturedTabTitle and ignores favIconUrl for video polling.
+  bg.log.length = 0;
+  bg.tabUpdated(7, { favIconUrl: 'https://example.com/icon.png' });
+  await drain();
+  assert.equal(bg.log.length, 0, 'favIconUrl update must not poll video');
+  bg.tabUpdated(7, { title: 'Track 2 - Artist' });
+  await drain();
+  assert.equal(bg.log.length, 0, 'title-only update must not poll video');
+  assert.equal(bg.state().capturedTabTitle, 'Track 2 - Artist');
+  const titleBcast = bg.engine.broadcasts.filter((m) => m && m.type === 'AUDIO_STATE_CHANGED').at(-1);
+  assert.equal(titleBcast.capturedTabTitle, 'Track 2 - Artist');
+
+  // Single-flight coalescing in pollCapturedTabVideo: 3 concurrent calls run at most 2 sequential probes (never overlapping).
+  bg.setHoldProbe(true);
+  const p1 = bg.sandbox.pollCapturedTabVideo();
+  const p2 = bg.sandbox.pollCapturedTabVideo();
+  const p3 = bg.sandbox.pollCapturedTabVideo();
+  await until(() => bg.probeHolds.length === 1, 'first coalesced probe');
+  await drain();
+  assert.equal(bg.probeHolds.length, 1, 'overlapping polls must coalesce while one is in flight');
+  bg.probeHolds.shift()();
+  await until(() => bg.probeHolds.length === 1, 'trailing coalesced probe');
+  bg.probeHolds.shift()();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(bg.probeHolds.length, 0);
+});
+
+test('background: Alt+M opens sidePanel synchronously and tracks fallbackWindowId; Alt+E explains errors and arms pendingEq', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  // Alt+M with tab.windowId calls sidePanel.open synchronously before returning from onCommand.
+  const openPromise = bg.command('toggle-miniplayer', { id: 7, windowId: 55 });
+  assert.deepEqual(plain(bg.sidePanelOpens), [{ windowId: 55 }], 'sidePanel.open invoked synchronously inside command handler');
+  await openPromise;
+  // When sidePanel fails, opens fallback window and tracks fallbackWindowId; second Alt+M closes it.
+  bg.setSidePanelFail(true);
+  await bg.command('toggle-miniplayer', { id: 7, windowId: 55 });
+  assert.equal(bg.windowCreates.length, 1);
+  const trackedId = bg.windowCreates[0].id;
+  assert.equal(bg.state().fallbackWindowId, trackedId);
+  await bg.command('toggle-miniplayer', { id: 7, windowId: 55 });
+  assert.deepEqual(bg.windowRemoves, [trackedId]);
+  assert.equal(bg.state().fallbackWindowId, null);
+  // Closing the window externally clears fallbackWindowId via windows.onRemoved.
+  await bg.command('toggle-miniplayer', { id: 7, windowId: 55 });
+  const secondId = bg.windowCreates[1].id;
+  assert.equal(bg.state().fallbackWindowId, secondId);
+  bg.windowRemoved(secondId);
+  assert.equal(bg.state().fallbackWindowId, null);
+
+  // Alt+E with stayOpen on + activeTab error explains error and arms pendingEq.
+  bg.local.stayOpen = true;
+  bg.failNextStream('Extension has not been invoked for the current page.');
+  await bg.command('toggle-eq', { id: 7, windowId: 55 });
+  assert.equal(bg.badge.text, '!');
+  assert.match(bg.badge.title, /Click the icon now/);
+  assert.equal(bg.session.pendingEq?.tabId, 7);
+});
+
+test('background: getActualCaptureStatus broadcasts AUDIO_STATE_CHANGED false after silent offscreen death', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  await capture(bg, 7);
+  bg.engine.broadcasts.length = 0;
+  // Simulate silent offscreen death (no CAPTURE_ENDED).
+  bg.setOffscreen(false);
+  bg.engine.capturing = false;
+  const status = await bg.sandbox.getActualCaptureStatus();
+  assert.equal(status.isCapturing, false);
+  const offBroadcast = bg.engine.broadcasts.filter((m) => m && m.type === 'AUDIO_STATE_CHANGED').at(-1);
+  assert.equal(offBroadcast?.isCapturing, false, 'silent offscreen death must broadcast AUDIO_STATE_CHANGED false');
+});
+
+test('background: Alt+M after SW sleep closes an open fallback window (focused, unfocused, or when sidePanel throws)', async () => {
+  // 1. Focused fallback window after SW sleep (fallbackWindowId is null): closes synchronously without opening sidePanel.
+  {
+    const bg = loadBackground();
+    await bg.ready();
+    const url = bg.sandbox.chrome.runtime.getURL('popup.html?undocked=true');
+    await bg.command('toggle-miniplayer', { id: 9, windowId: 88, url });
+    assert.deepEqual(bg.windowRemoves, [88]);
+    assert.equal(bg.sidePanelOpens.length, 0);
+  }
+  // 2. Normal tab focused while stale fallback window survived SW sleep: sidePanel opens AND stale fallback window closes.
+  {
+    const bg = loadBackground();
+    await bg.ready();
+    const url = bg.sandbox.chrome.runtime.getURL('popup.html?undocked=true');
+    bg.sandbox.chrome.runtime.getContexts = async ({ contextTypes }) => (
+      contextTypes?.includes('TAB') ? [{ documentUrl: url, windowId: 77 }] : []
+    );
+    await bg.command('toggle-miniplayer', { id: 7, windowId: 55, url: 'https://listen.tidal.com/' });
+    assert.deepEqual(plain(bg.sidePanelOpens), [{ windowId: 55 }]);
+    assert.deepEqual(bg.windowRemoves, [77], 'stale fallback window must not be left open');
+  }
+  // 3. sidePanel.open throws while fallback window survived SW sleep: closes existing fallback window instead of re-focusing.
+  {
+    const bg = loadBackground();
+    await bg.ready();
+    bg.setSidePanelFail(true);
+    const url = bg.sandbox.chrome.runtime.getURL('popup.html?undocked=true');
+    bg.sandbox.chrome.runtime.getContexts = async ({ contextTypes }) => (
+      contextTypes?.includes('TAB') ? [{ documentUrl: url, windowId: 66 }] : []
+    );
+    await bg.command('toggle-miniplayer', { id: 7, windowId: 55, url: 'https://listen.tidal.com/' });
+    assert.deepEqual(bg.windowRemoves, [66]);
+    assert.equal(bg.windowCreates.length, 0);
+  }
+  // 4. Normal browser window (type: 'normal') holding popup.html?undocked=true as a tab is NEVER closed by Alt+M.
+  {
+    const bg = loadBackground();
+    await bg.ready();
+    const url = bg.sandbox.chrome.runtime.getURL('popup.html?undocked=true');
+    bg.sandbox.chrome.runtime.getContexts = async ({ contextTypes }) => (
+      contextTypes?.includes('TAB') ? [{ documentUrl: url, windowId: 1, tabId: 8 }] : []
+    );
+    await bg.command('toggle-miniplayer', { id: 7, windowId: 1, url: 'https://listen.tidal.com/' });
+    assert.deepEqual(bg.windowRemoves, [], 'normal browser window must never be removed');
+    await bg.command('toggle-miniplayer', { id: 8, windowId: 1, url });
+    assert.deepEqual(bg.windowRemoves, [], 'normal browser window must never be removed even when undocked tab is focused');
+  }
+});
+
+test('background: clearEndedCaptureMovieState broadcasts MOVIE_MODE_CHANGED false when clearing active movie session', async () => {
+  const bg = loadBackground();
+  await bg.ready();
+  await bg.send({ type: 'SET_MOVIE_MODE', movieMode: true });
+  await capture(bg, 7);
+  assert.equal(snap(bg).effective, true);
+  bg.engine.broadcasts.length = 0;
+  bg.setOffscreen(false);
+  bg.engine.capturing = false;
+  const status = await bg.sandbox.getActualCaptureStatus();
+  await bg.sandbox.clearEndedCaptureMovieState(status);
+  const movieOff = bg.engine.broadcasts.filter((m) => m && m.type === 'MOVIE_MODE_CHANGED').at(-1);
+  assert.equal(movieOff?.movieMode, false, 'clearing ended movie capture must broadcast MOVIE_MODE_CHANGED false');
 });

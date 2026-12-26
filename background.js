@@ -18,6 +18,13 @@ function isOtherMediaServiceUrl(url) {
 }
 const reinjectedTabs = new Map(); // tabId -> how many times the page script was re-injected (diagnostics)
 let capturedTabId = null;
+let capturedTabTitle = null;
+let fallbackWindowId = null;
+if (chrome.windows && chrome.windows.onRemoved) {
+  chrome.windows.onRemoved.addListener((winId) => {
+    if (winId === fallbackWindowId) fallbackWindowId = null;
+  });
+}
 
 // Movie mode (1.5.5, L-01). The service worker is the authority: the offscreen engine only applies a mode it has acknowledged.
 let movieState = {
@@ -98,8 +105,10 @@ async function saveMovieState() {
 async function clearEndedCaptureMovieState(status) {
   if (!status || status.isCapturing || capturedTabId !== null) return;
   if (!(movieState.captureSessionId > 0)) return;
+  stopMovieWatchTimer();
   movieState = emptyMovieState();
   await saveMovieState();
+  broadcastMovieMode();
 }
 
 function moviePayload() {
@@ -142,6 +151,7 @@ const BADGE_ON_COLOR = '#00838f';
 const BADGE_ALERT_COLOR = '#c62828';
 let badgeCapturing = false;
 let badgeAlertTimer = null;
+let lastBadge = null; // { text, color, title }
 function callAction(method, arg) {
   try {
     const fn = chrome.action && chrome.action[method];
@@ -153,12 +163,20 @@ function callAction(method, arg) {
 function setCaptureBadge(on) {
   badgeCapturing = !!on;
   if (badgeAlertTimer) return; // the alert shows out its time, then this state
-  callAction('setBadgeBackgroundColor', { color: BADGE_ON_COLOR });
-  callAction('setBadgeText', { text: badgeCapturing ? 'ON' : '' });
-  callAction('setTitle', { title: badgeCapturing ? 'Universal Mini-Player & DJ Bass Booster (Audio EQ ON)' : 'Universal Mini-Player & DJ Bass Booster' });
+  const text = badgeCapturing ? 'ON' : '';
+  const color = BADGE_ON_COLOR;
+  const title = badgeCapturing
+    ? 'Universal Mini-Player & DJ Bass Booster (Audio EQ ON)'
+    : 'Universal Mini-Player & DJ Bass Booster';
+  if (lastBadge && lastBadge.text === text && lastBadge.color === color && lastBadge.title === title) return;
+  lastBadge = { text, color, title };
+  callAction('setBadgeBackgroundColor', { color });
+  callAction('setBadgeText', { text });
+  callAction('setTitle', { title });
 }
 function flashBadgeAlert(reason = 'Could not toggle Audio EQ', ms = 2500) {
   clearTimeout(badgeAlertTimer);
+  lastBadge = null;
   callAction('setBadgeBackgroundColor', { color: BADGE_ALERT_COLOR });
   callAction('setBadgeText', { text: '!' });
   callAction('setTitle', { title: reason });
@@ -209,16 +227,16 @@ function onActionClicked(tab) {
   }
   if (!tab || tab.id === undefined) return Promise.resolve(false);
   return takePendingEq(tab.id)
-    .then((p) => (p && capturedTabId !== tab.id ? startAudioCapture(tab.id).then(() => true) : false))
+    .then((p) => (p && capturedTabId !== tab.id ? startAudioCapture(tab.id, beginStartRequest(), tab.title || null).then(() => true) : false))
     .catch(() => false);
 }
 chrome.action.onClicked.addListener(onActionClicked);
 
-async function openPanelOrWindow() {
-  if (chrome.sidePanel) {
+async function openPanelOrWindow(windowId) {
+  if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
     try {
-      const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-      await chrome.sidePanel.open({ windowId: win.id });
+      const id = windowId !== undefined ? windowId : (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id;
+      await chrome.sidePanel.open({ windowId: id });
       return 'panel';
     } catch (e) {}
   }
@@ -341,7 +359,7 @@ function enqueuePresetWrite(fn) {
 
 function isFactoryPresetName(name) {
   if (typeof name !== 'string') return false;
-  const folded = name.toLowerCase();
+  const folded = name.trim().toLowerCase();
   return FACTORY_PRESET_NAMES.some((factory) => factory.toLowerCase() === folded);
 }
 
@@ -524,27 +542,52 @@ async function admitWrite(message) {
   return { refusal: { success: false, saved: false, error: 'stale-view', stateRev: state.stateRev, state } };
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const data = await chrome.storage.local.get(['presets', 'currentParams', 'currentPreset']);
-  if (!data.presets) {
-    await chrome.storage.local.set({ presets: DEFAULT_PRESETS });
-  } else {
-    // The container is rewritten. Each stored entry is copied as it is: no normalisation and no
-    // backfill of `dynamics` (R-28). Factory definitions are not written onto entries that exist.
-    const merged = { ...DEFAULT_PRESETS, ...data.presets };
-    await chrome.storage.local.set({ presets: merged });
-  }
-  if (!data.currentParams) {
-    await chrome.storage.local.set({
-      currentParams: DEFAULT_PRESETS["Punchy Bass & Clarity"]
-    });
-  }
-  if (!data.currentPreset) {
-    await chrome.storage.local.set({ currentPreset: "Punchy Bass & Clarity" });
-  }
+chrome.runtime.onInstalled.addListener(async (details) => {
+  await enqueuePresetWrite(async () => {
+    const data = await chrome.storage.local.get(['presets', 'currentParams', 'currentPreset']);
+    const updates = {};
+    if (!data.presets || typeof data.presets !== 'object' || Array.isArray(data.presets)) {
+      updates.presets = { ...DEFAULT_PRESETS };
+    } else {
+      // Only write when factory keys are missing, avoiding an unconditional rewrite on reload that wakes movie-sound-link.js.
+      // Each stored entry is copied as it is: no normalisation and no backfill of `dynamics` (R-28).
+      const missingFactory = FACTORY_PRESET_NAMES.some(
+        (name) => !Object.prototype.hasOwnProperty.call(data.presets, name)
+      );
+      if (missingFactory) {
+        updates.presets = { ...DEFAULT_PRESETS, ...data.presets };
+      }
+    }
+    if (!data.currentParams) {
+      updates.currentParams = DEFAULT_PRESETS["Punchy Bass & Clarity"];
+    }
+    if (!data.currentPreset) {
+      updates.currentPreset = "Punchy Bass & Clarity";
+    }
+    if (Object.keys(updates).length > 0) {
+      await chrome.storage.local.set(updates);
+    }
+  });
   // Settings of removed features (floating button, Physics side panel).
   await chrome.storage.local.remove(['showFloatingButton', 'showFloatingButton_userExplicit', 'physicsPanelOpen']);
   await restoreStayOpen();
+  // Re-inject the Movie Sound link into already-open Movie Sound tabs on install/update/reload (not chrome_update)
+  // so reload reconnects without a page refresh.
+  const reason = details && details.reason;
+  if ((!reason || reason === 'install' || reason === 'update') && chrome.tabs?.query && chrome.scripting?.executeScript) {
+    try {
+      const movieTabs = await chrome.tabs.query({ url: 'http://127.0.0.1:8791/*' });
+      for (const tab of movieTabs || []) {
+        if (tab && tab.id !== undefined && typeof tab.url === 'string' && tab.url.startsWith('http://127.0.0.1:8791/')) {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['movie-sound-link.js'],
+            injectImmediately: true
+          }).catch(() => {});
+        }
+      }
+    } catch (_) { /* ignore if Movie Sound tab query/inject is unavailable */ }
+  }
 });
 
 async function isOffscreenOpen() {
@@ -584,60 +627,79 @@ async function ensureOffscreenDocument() {
 }
 
 function broadcastAudioState(isCapturing, tabId = null) {
+  if (!isCapturing) capturedTabTitle = null;
   const sent = chrome.runtime.sendMessage({
     type: 'AUDIO_STATE_CHANGED',
     isCapturing,
     tabId,
+    capturedTabTitle: isCapturing ? capturedTabTitle : null,
     ...moviePayload()
   });
   if (sent && typeof sent.catch === 'function') sent.catch(() => {});
   setCaptureBadge(isCapturing);
+}
 
-  if (tabId) {
-    chrome.tabs.sendMessage(tabId, {
-      type: 'AUDIO_STATE_CHANGED',
-      isCapturing
-    }).catch(() => {});
+async function clearStaleCaptureStorage(statusGen) {
+  if (statusGen !== bgCaptureGen) return false;
+  const hadMem = capturedTabId !== null;
+  capturedTabId = null;
+  capturedTabTitle = null;
+  const stored = await chrome.storage.local.get(['capturedTabId', 'isAudioCapturing']);
+  if (statusGen !== bgCaptureGen) return false;
+  const wasActive = hadMem || stored.capturedTabId != null || stored.isAudioCapturing === true;
+  if (wasActive) {
+    await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
   }
+  return wasActive;
 }
 
 // Check live audio capture status directly from the running offscreen document
 async function getActualCaptureStatus() {
+  const statusGen = bgCaptureGen;
   const offscreenOpen = await isOffscreenOpen();
   if (!offscreenOpen) {
-    if (capturedTabId) {
-      capturedTabId = null;
-      await chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
+    if (statusGen === bgCaptureGen) {
+      const wasActive = await clearStaleCaptureStorage(statusGen);
+      if (statusGen === bgCaptureGen) {
+        if (wasActive) broadcastAudioState(false);
+        else setCaptureBadge(false);
+      }
     }
-    setCaptureBadge(false);
-    return { isCapturing: false, tabId: null };
+    return { isCapturing: false, tabId: null, engine: null };
   }
 
   if (!capturedTabId) {
-    const data = await chrome.storage.local.get(['capturedTabId', 'isAudioCapturing']);
-    if (data.capturedTabId) {
+    const data = await chrome.storage.local.get('capturedTabId');
+    if (statusGen === bgCaptureGen && !capturedTabId && data.capturedTabId) {
       capturedTabId = data.capturedTabId;
     }
   }
 
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage({
-      target: 'offscreen',
-      type: 'GET_AUDIO_STATUS'
-    }, (res) => {
-      if (chrome.runtime.lastError || !res) {
-        resolve({ isCapturing: false, tabId: null });
-      } else {
-        const isCapturing = !!res.isCapturing;
-        if (!isCapturing && capturedTabId) {
-          capturedTabId = null;
-          chrome.storage.local.set({ capturedTabId: null, isAudioCapturing: false });
-        }
-        setCaptureBadge(isCapturing);
-        resolve({ isCapturing, tabId: capturedTabId });
+  const res = await sendOffscreen({ type: 'GET_AUDIO_STATUS' });
+  if (!res || res.lastError || res.success === false) {
+    if (statusGen === bgCaptureGen) {
+      const wasActive = await clearStaleCaptureStorage(statusGen);
+      if (statusGen === bgCaptureGen) {
+        if (wasActive) broadcastAudioState(false);
+        else setCaptureBadge(false);
       }
-    });
-  });
+    }
+    return { isCapturing: false, tabId: null, engine: null };
+  }
+
+  const isCapturing = !!res.isCapturing;
+  if (statusGen === bgCaptureGen) {
+    if (!isCapturing) {
+      const wasActive = await clearStaleCaptureStorage(statusGen);
+      if (statusGen === bgCaptureGen) {
+        if (wasActive) broadcastAudioState(false);
+        else setCaptureBadge(false);
+      }
+    } else {
+      setCaptureBadge(true);
+    }
+  }
+  return { isCapturing, tabId: isCapturing ? capturedTabId : null, engine: res };
 }
 
 // Translate Chrome's tabCapture errors into something actionable.
@@ -670,7 +732,10 @@ async function abandonCaptureStartup(tabId, sessionId) {
   }
   const stillOurs = movieState.captureSessionId === sessionId || (movieState.captureSessionId === 0 && capturedTabId === tabId);
   if (stillOurs) {
-    if (capturedTabId === tabId) capturedTabId = null;
+    if (capturedTabId === tabId) {
+      capturedTabId = null;
+      capturedTabTitle = null;
+    }
     movieState = emptyMovieState();
     try { await saveMovieState(); } catch (_) {}
     stopMovieWatchTimer();
@@ -683,7 +748,7 @@ async function abandonCaptureStartup(tabId, sessionId) {
 
 // `entry` (beginStartRequest) is taken synchronously by the caller (or here, before the first await). Once the stream id
 // is in hand the request claims a new generation, which every later wait checks.
-async function startAudioCapture(tabId, entry = beginStartRequest()) {
+async function startAudioCapture(tabId, entry = beginStartRequest(), knownTitle = null) {
   if (entry.gen !== bgCaptureGen) throw new Error('Capture cancelled before stream acquisition');
   // CRITICAL: Call getMediaStreamId immediately so the user gesture token from the message is fresh!
   const streamId = await chrome.tabCapture.getMediaStreamId({
@@ -711,18 +776,19 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
     // answered late started its film on the music buffer and was switched, with a short gap, within the first second.
     searchFramesAgain(tabId);
     const looking = probeTabVideoState(tabId, 600);
-    await ensureOffscreenDocument();
-    if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during offscreen setup');
+    const titleLookup = knownTitle !== null
+      ? Promise.resolve(knownTitle)
+      : chrome.tabs.get(tabId).then((t) => t?.title || null).catch(() => null);
+    const [, vRes, resolvedTitle] = await Promise.all([ensureOffscreenDocument(), looking, titleLookup]);
+    if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during probe');
 
+    // Read params/dynamics AFTER setup & probe finish so slider/preset edits during startup are never overwritten.
     const stored = await chrome.storage.local.get(['currentParams', 'currentPreset', 'presets', 'dynamics']);
     if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during probe');
     const presets = { ...DEFAULT_PRESETS, ...(stored.presets || {}) };
     const currentPreset = stored.currentPreset || 'Punchy Bass & Clarity';
     const params = stored.currentParams || presets[currentPreset] || DEFAULT_PRESETS['Punchy Bass & Clarity'];
     const dynamics = normaliseDynamics(stored.dynamics);
-
-    const vRes = await looking;
-    if (myBgGen !== bgCaptureGen) throw new Error('Capture cancelled during probe');
 
     const effectiveOverride = (movieState.captureSessionId === 0 && movieState.override !== null) ? movieState.override : stagedOverride;
     const initialDetected = vRes?.state === 'video';
@@ -731,7 +797,7 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
     const response = await sendOffscreen({
       type: 'START_AUDIO_CAPTURE',
       streamId,
-      params,
+      params: engineParams(params),
       dynamics,
       movieMode: initialEffective,
       sessionId
@@ -752,6 +818,7 @@ async function startAudioCapture(tabId, entry = beginStartRequest()) {
     if (myBgGen !== bgCaptureGen) throw await abandonCaptureStartup(tabId, sessionId);
 
     capturedTabId = tabId;
+    capturedTabTitle = resolvedTitle || null;
     movieState = {
       captureSessionId: sessionId,
       tabId,
@@ -790,6 +857,7 @@ async function stopAudioCapture({ preserveGen = false } = {}) {
 
   if (myStopGen !== bgCaptureGen) return { success: true }; // a newer capture started while stopping
   capturedTabId = null;
+  capturedTabTitle = null;
   movieState = emptyMovieState();
   try { await saveMovieState(); } catch (_) {}
   try { await clearPendingEq(); } catch (_) {}
@@ -960,28 +1028,50 @@ function askPage(tabId, timeoutMs) {
   });
 }
 
+let videoPollInFlight = false;
+let videoPollAgain = false;
+
 async function pollCapturedTabVideo(opts = {}) {
-  await ensureMovieState();
-  if (!capturedTabId || !movieState.captureSessionId) return;
-  const sessionId = movieState.captureSessionId;
-  const tabId = capturedTabId;
-  const res = await probeTabVideoState(tabId, 700, { frames: movieState.override === null });
-  if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
-  const before = `${movieState.detected} ${movieState.audioSince}`;
-  if (res.state === 'video') {
-    movieState.audioSince = 0;
-    movieState.detected = true;
-  } else if (res.state === 'audio') {
-    if (!movieState.detected) movieState.audioSince = 0;
-    else if (!movieState.audioSince) movieState.audioSince = Date.now();
-    else if (Date.now() - movieState.audioSince >= PICTURE_GONE_MS) {
-      movieState.detected = false;
-      movieState.audioSince = 0;
-    }
+  if (videoPollInFlight) {
+    videoPollAgain = true;
+    return;
   }
-  if (before !== `${movieState.detected} ${movieState.audioSince}`) await saveMovieState(); // most looks change nothing
-  if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
-  if (movieState.override === null && movieState.detected !== movieState.effective) {
+  videoPollInFlight = true;
+  let pendingApply = null;
+  try {
+    do {
+      videoPollAgain = false;
+      await ensureMovieState();
+      if (!capturedTabId || !movieState.captureSessionId) return;
+      const sessionId = movieState.captureSessionId;
+      const tabId = capturedTabId;
+      const res = await probeTabVideoState(tabId, 700, { frames: movieState.override === null });
+      if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
+      const before = `${movieState.detected} ${movieState.audioSince}`;
+      if (res.state === 'video') {
+        movieState.audioSince = 0;
+        movieState.detected = true;
+      } else if (res.state === 'audio') {
+        if (!movieState.detected) movieState.audioSince = 0;
+        else if (!movieState.audioSince) movieState.audioSince = Date.now();
+        else if (Date.now() - movieState.audioSince >= PICTURE_GONE_MS) {
+          movieState.detected = false;
+          movieState.audioSince = 0;
+        }
+      }
+      if (before !== `${movieState.detected} ${movieState.audioSince}`) await saveMovieState(); // most looks change nothing
+      if (capturedTabId !== tabId || movieState.captureSessionId !== sessionId) return;
+      if (movieState.override === null && movieState.detected !== movieState.effective) {
+        pendingApply = { sessionId, tabId };
+      } else {
+        pendingApply = null;
+      }
+    } while (videoPollAgain);
+  } finally {
+    videoPollInFlight = false;
+  }
+  if (pendingApply) {
+    const { sessionId, tabId } = pendingApply;
     // Wake recovery is already on this queue, so it applies the switch itself. Every other caller waits its turn.
     const run = () => applyDetectedMovieMode(sessionId, tabId);
     if (opts.inline) await run();
@@ -1005,6 +1095,9 @@ async function applyDetectedMovieMode(sessionId, tabId) {
 async function handleSetMovieMode(message) {
   await ensureMovieState();
   const status = await getActualCaptureStatus();
+  if (!status.isCapturing) {
+    await clearEndedCaptureMovieState(status);
+  }
   const sessionId = movieState.captureSessionId;
   const tabId = status.tabId;
   let candidateOverride;
@@ -1060,12 +1153,20 @@ async function recoverCaptureSessionOnWake() {
       await clearEndedCaptureMovieState(status);
       return;
     }
-    const engine = await sendOffscreen({ type: 'GET_AUDIO_STATUS' });
-    if (wakeGen !== bgCaptureGen) return;
+    const engine = status.engine;
+    try {
+      const tab = await chrome.tabs.get(status.tabId);
+      if (wakeGen !== bgCaptureGen) return;
+      capturedTabTitle = tab?.title || null;
+    } catch (_) {
+      if (wakeGen !== bgCaptureGen) return;
+      capturedTabTitle = null;
+    }
     const engineMovieMode = !!engine?.movieMode;
+    const engineSessionId = engine?.sessionId || null;
     if (movieState.tabId !== status.tabId || !movieState.captureSessionId) {
       movieState = {
-        captureSessionId: Date.now(),
+        captureSessionId: engineSessionId ?? Date.now(),
         tabId: status.tabId,
         effective: engineMovieMode,
         override: movieState.tabId === status.tabId ? movieState.override : null,
@@ -1073,13 +1174,11 @@ async function recoverCaptureSessionOnWake() {
         audioSince: 0
       };
     } else {
+      if (engineSessionId !== null) movieState.captureSessionId = engineSessionId;
       movieState.effective = engineMovieMode;
     }
     await saveMovieState();
-    if (wakeGen !== bgCaptureGen) {
-      await saveMovieState();
-      return;
-    }
+    if (wakeGen !== bgCaptureGen) return;
     if (movieState.override !== null && movieState.effective !== movieState.override) {
       const sessionId = movieState.captureSessionId;
       const tabId = status.tabId;
@@ -1092,10 +1191,7 @@ async function recoverCaptureSessionOnWake() {
             && res?.success === true && typeof res.movieMode === 'boolean') {
           movieState.effective = res.movieMode;
           await saveMovieState();
-          if (wakeGen !== bgCaptureGen) {
-            await saveMovieState();
-            return;
-          }
+          if (wakeGen !== bgCaptureGen) return;
           broadcastMovieMode();
         }
       }
@@ -1176,53 +1272,130 @@ async function findAudioCaptureTab(preferredTabId = null) {
 
 // Clean up when tabs close. The in-memory id is lost when the worker restarts, so fall back to storage.
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  if (!capturedTabId) {
-    capturedTabId = (await chrome.storage.local.get('capturedTabId')).capturedTabId || null;
+  reinjectedTabs.delete(tabId);
+  if (frameWatch.tabId === tabId) {
+    frameWatch = { tabId: null, frames: 0, changedAt: 0, searchedAt: 0, filmFrame: null };
   }
   if (tabId === capturedTabId) {
+    await stopAudioCapture();
+    return;
+  }
+  if (capturedTabId !== null) return;
+  const genBefore = bgCaptureGen;
+  const storedId = (await chrome.storage.local.get('capturedTabId')).capturedTabId || null;
+  if (genBefore !== bgCaptureGen || capturedTabId !== null) return;
+  if (tabId === storedId) {
+    capturedTabId = storedId;
     await stopAudioCapture();
   }
 });
 
 // A navigation on the captured tab can swap audio for video. The watcher also polls on its own timer.
 chrome.tabs.onUpdated.addListener((tabId, change) => {
-  if (!tabId || tabId !== capturedTabId) return;
+  if (!tabId || tabId !== capturedTabId || !change) return;
+  if (typeof change.title === 'string' && change.title !== capturedTabTitle) {
+    capturedTabTitle = change.title || null;
+    broadcastAudioState(true, tabId);
+  }
   // Another address, or the tab starting or ceasing to sound: a film in a frame may have begun (1.5.14).
-  if (change && (change.url || typeof change.audible === 'boolean')) searchFramesAgain(tabId);
-  pollCapturedTabVideo().catch(() => {});
+  if (change.url || typeof change.audible === 'boolean') searchFramesAgain(tabId);
+  if (change.url || typeof change.audible === 'boolean' || change.status === 'complete') {
+    pollCapturedTabVideo().catch(() => {});
+  }
 });
+
+// Only remove a dedicated fallback popup window, never an ordinary browser window holding other tabs.
+async function isDedicatedFallbackPopup(windowId) {
+  if (windowId === undefined || windowId === null || !chrome.windows || typeof chrome.windows.get !== 'function') return false;
+  try {
+    const win = await chrome.windows.get(windowId);
+    return !!win && win.type === 'popup';
+  } catch (_) {
+    return false;
+  }
+}
 
 // Stay-open window (single instance). `minibar` asks the window to highlight its Mini bar button.
 async function findFallbackWindow() {
   const url = chrome.runtime.getURL(FALLBACK_WINDOW_URL);
   const contexts = await chrome.runtime.getContexts({ contextTypes: ['TAB'] });
-  return contexts.find(c => c.documentUrl && c.documentUrl.startsWith(url)) || null;
+  for (const c of contexts) {
+    if (!c.documentUrl || !c.documentUrl.startsWith(url)) continue;
+    if (await isDedicatedFallbackPopup(c.windowId)) return c;
+  }
+  return null;
 }
 
 async function openFallbackWindow({ minibar = false } = {}) {
   const existing = await findFallbackWindow();
   if (existing) {
+    if (existing.windowId !== undefined) fallbackWindowId = existing.windowId;
     await chrome.windows.update(existing.windowId, { focused: true });
     if (minibar) chrome.runtime.sendMessage({ type: 'MINIBAR_HINT' }).catch(() => {});
     return;
   }
   // Initial size only; the page then fits the window to its content (popup.js fitUndockedWindow).
-  await chrome.windows.create({
+  const win = await chrome.windows.create({
     url: chrome.runtime.getURL(FALLBACK_WINDOW_URL + (minibar ? '&minibar=1' : '')),
     type: 'popup',
     width: 440,
     height: 600
   });
+  if (win && win.id !== undefined) fallbackWindowId = win.id;
 }
 
 
 // Keyboard shortcut handlers
-chrome.commands.onCommand.addListener(async (command) => {
+chrome.commands.onCommand.addListener(async (command, tab) => {
   try {
     if (command === 'toggle-miniplayer') {
       // Opens the screen in the side panel; a second press while the window fallback is open closes it.
+      if (fallbackWindowId !== null) {
+        const winId = fallbackWindowId;
+        fallbackWindowId = null;
+        if (await isDedicatedFallbackPopup(winId)) {
+          try {
+            await chrome.windows.remove(winId);
+            return;
+          } catch (_) { /* already closed; fall through */ }
+        }
+        await openPanelOrWindow(tab?.windowId);
+        return;
+      }
+      // Pressing Alt+M inside a dedicated fallback popup after SW sleep closes it without opening sidePanel.
+      const fallbackUrl = chrome.runtime.getURL(FALLBACK_WINDOW_URL);
+      if (tab && typeof tab.url === 'string' && tab.url.startsWith(fallbackUrl) && tab.windowId !== undefined) {
+        if (await isDedicatedFallbackPopup(tab.windowId)) {
+          fallbackWindowId = null;
+          await chrome.windows.remove(tab.windowId);
+          return;
+        }
+      }
+      if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function' && tab && tab.windowId !== undefined) {
+        // Call synchronously before any await so Chrome's user-gesture token stays valid.
+        try {
+          await chrome.sidePanel.open({ windowId: tab.windowId });
+          // If a dedicated fallback popup survived across SW sleep, close it so both surfaces are never open together.
+          const stale = await findFallbackWindow();
+          if (stale) {
+            fallbackWindowId = null;
+            await chrome.windows.remove(stale.windowId).catch(() => {});
+          }
+          return;
+        } catch (_) {
+          const existing = await findFallbackWindow();
+          if (existing) {
+            fallbackWindowId = null;
+            await chrome.windows.remove(existing.windowId);
+            return;
+          }
+          await openFallbackWindow();
+          return;
+        }
+      }
       const existing = await findFallbackWindow();
       if (existing) {
+        fallbackWindowId = null;
         await chrome.windows.remove(existing.windowId);
         return;
       }
@@ -1233,11 +1406,22 @@ chrome.commands.onCommand.addListener(async (command) => {
         const res = await stopAudioCapture();
         if (res && res.success === false) flashBadgeAlert(res.error || 'Audio EQ did not stop');
       } else {
+        const entry = beginStartRequest();
         const targetTab = await findAudioCaptureTab();
-        if (targetTab?.id) {
-          await startAudioCapture(targetTab.id);
-        } else {
+        if (entry.gen !== bgCaptureGen || entry.seq !== bgStartSeq) return;
+        if (!targetTab?.id) {
           flashBadgeAlert('No audio tab found to capture'); // nothing to attach to
+          return;
+        }
+        try {
+          await startAudioCapture(targetTab.id, entry, targetTab.title || null);
+        } catch (err) {
+          const stayOn = !!(await chrome.storage.local.get('stayOpen')).stayOpen;
+          if (stayOn && /invoked|activeTab/i.test(err?.message || '')) {
+            pendingEq = { tabId: targetTab.id, at: Date.now() };
+            await chrome.storage.session.set({ pendingEq }).catch(() => {});
+          }
+          flashBadgeAlert(explainCaptureError(err, targetTab, stayOn));
         }
       }
     }
@@ -1266,7 +1450,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
           }
           try {
-            const result = await startAudioCapture(targetTab.id, entry); // first, while the click is fresh
+            const result = await startAudioCapture(targetTab.id, entry, targetTab.title || null); // first, while the click is fresh
             sendResponse({ success: true, result, capturedTabId, tabTitle: targetTab.title || null, ...moviePayload() });
           } catch (err) {
             // The icon completes a refused switch-on only while it opens the panel (Stay open on); otherwise it
@@ -1382,9 +1566,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'READ_PRESET_STATE': {
           // Queued behind earlier preset writes, so a screen that edited after Reset or pick
           // hydrates the state those writes left, not the reply that was already in flight.
-          // Recovery also repairs an interrupted engine dispatch before confirming that state.
+          // Recovery also repairs an interrupted engine dispatch unless the caller asks for read-only (repair: false).
           const result = await enqueuePresetWrite(async () => {
             const state = await readPresetSnapshot();
+            if (message.repair === false) return state;
             const open = await isOffscreenOpen();
             const offscreen = open ? await tellOffscreen(state.currentParams, state.dynamics) : null;
             return { ...state, applied: !!(offscreen && offscreen.ok), offscreen };
@@ -1403,6 +1588,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           let tabTitle = null;
           if (status.isCapturing && status.tabId) {
             try { tabTitle = (await chrome.tabs.get(status.tabId)).title || null; } catch { tabTitle = null; }
+            capturedTabTitle = tabTitle;
+          } else {
+            capturedTabTitle = null;
           }
           sendResponse({
             capturedTabId: status.tabId,
@@ -1438,8 +1626,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'SAVE_PRESET':
         case 'UPDATE_PRESET': {
-          const { name, params } = message;
-          if (isFactoryPresetName(name)) {
+          const { params } = message;
+          const rawName = typeof message.name === 'string' ? message.name : '';
+          const trimmedName = rawName.trim();
+          if (!trimmedName) {
+            sendResponse({ success: false, error: 'invalid-name' });
+            break;
+          }
+          if (isFactoryPresetName(rawName) || (message.type === 'SAVE_PRESET' && isFactoryPresetName(trimmedName))) {
             sendResponse({ success: false, error: 'factory-name' });
             break;
           }
@@ -1448,6 +1642,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (admit.refusal) return admit.refusal;
             const data = await chrome.storage.local.get(['presets', 'dynamics']);
             const p = { ...DEFAULT_PRESETS, ...(data.presets || {}) };
+            // Preserve exact legacy preset key on UPDATE_PRESET so updating "Custom " never overwrites "Custom".
+            const name = (message.type === 'UPDATE_PRESET' && Object.prototype.hasOwnProperty.call(p, rawName))
+              ? rawName : trimmedName;
+            if (isFactoryPresetName(name)) {
+              return { success: false, error: 'factory-name' };
+            }
             const clean = paramsWithoutDynamics(params);
             const dyn = message.dynamics === undefined ? normaliseDynamics(data.dynamics) : normaliseDynamics(message.dynamics);
             p[name] = { ...clean, dynamics: dyn };
@@ -1464,13 +1664,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'DELETE_PRESET': {
+          const rawName = typeof message.name === 'string' ? message.name : '';
+          const trimmed = rawName.trim();
+          if (!trimmed) {
+            sendResponse({ success: false, error: 'invalid-name' });
+            break;
+          }
+          if (isFactoryPresetName(rawName) || isFactoryPresetName(trimmed)) {
+            sendResponse({ success: false, error: 'factory-name' });
+            break;
+          }
           const result = await enqueuePresetWrite(async () => {
             const admit = await admitWrite(message);
             if (admit.refusal) return admit.refusal;
-            const { name } = message;
             const data = await chrome.storage.local.get('presets');
             const p = { ...DEFAULT_PRESETS, ...(data.presets || {}) };
-            delete p[name];
+            const targetName = Object.prototype.hasOwnProperty.call(p, rawName) ? rawName : trimmed;
+            if (isFactoryPresetName(targetName)) {
+              return { success: false, error: 'factory-name' };
+            }
+            delete p[targetName];
             // Delete and the fallback selection are one operation and one publication.
             const selectedName = FACTORY_PRESET_NAMES[0];
             return writeSelection({

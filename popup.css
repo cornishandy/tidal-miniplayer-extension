@@ -8,7 +8,6 @@
   --bg-card: rgba(255, 255, 255, 0.03);
   --accent: #00e5ff;
   --accent-glow: rgba(0, 229, 255, 0.35);
-  --accent-gradient: linear-gradient(135deg, #00e5ff, #0077ff);
   --text-main: #ffffff;
   --text-muted: #9a9aa5;
   --border-color: rgba(255, 255, 255, 0.08);
@@ -233,9 +232,11 @@ button {
 
 .progress > div {
   height: 100%;
-  width: 0;
+  width: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
   background: var(--accent, #00e5ff);
-  transition: width 0.3s linear;
+  transition: transform 0.3s linear;
 }
 
 /* EQ switch row. Title, switch and Movie button stay one line; the badge is the only piece that may shrink. */
@@ -394,7 +395,7 @@ button {
   inset: 0;
   background-color: #333;
   border-radius: 20px;
-  transition: .2s;
+  transition: background-color 0.2s;
 }
 
 .slider-round:before {
@@ -406,7 +407,7 @@ button {
   bottom: 2px;
   background-color: white;
   border-radius: 50%;
-  transition: .2s;
+  transition: transform 0.2s, background-color 0.2s;
 }
 
 input:checked + .slider-round {
@@ -760,10 +761,12 @@ input:checked + .slider-round:before {
 .gr-meter > i {
   display: block;
   height: 100%;
-  width: 0;
+  width: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
   border-radius: 3px;
   background: var(--accent, #00e5ff);
-  transition: width 0.08s linear;
+  transition: transform 0.08s linear;
 }
 
 /* 3 dB and more: noticeable; 8 dB and more: heavy (the figure beside the bar says the same) */
@@ -808,17 +811,13 @@ input:checked + .slider-round:before {
 }
 
 .eq-row.movie-locked .eq-slider,
-.eq-row.movie-locked input[type="range"],
 .eq-row.movie-locked .eq-nudge-btn,
-.eq-row.movie-locked .nudge,
 .eq-row.movie-locked .eq-val {
   cursor: not-allowed;
 }
 
 .eq-row.movie-locked .eq-slider,
-.eq-row.movie-locked input[type="range"],
-.eq-row.movie-locked .eq-nudge-btn,
-.eq-row.movie-locked .nudge {
+.eq-row.movie-locked .eq-nudge-btn {
   opacity: 0.45;
 }
 
@@ -942,11 +941,6 @@ input:checked + .slider-round:before {
   cursor: pointer;
 }
 
-.toggle-row .eq-label {
-  flex: 1;
-  width: auto;
-}
-
 /* Footer */
 .foot {
   display: flex;
@@ -978,12 +972,19 @@ input:checked + .slider-round:before {
 }
 
 .dot {
+  position: relative;
   width: 12px;
   height: 12px;
   border-radius: 50%;
   border: none;
   cursor: pointer;
   padding: 0;
+}
+
+.dot::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
 }
 
 .dot.sel {
@@ -1012,6 +1013,24 @@ input:checked + .slider-round:before {
 @keyframes pulse {
   0%, 100% { box-shadow: 0 0 0 0 var(--accent-glow, rgba(0, 229, 255, 0.5)); }
   50% { box-shadow: 0 0 0 6px rgba(0, 229, 255, 0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link.pulse {
+    animation: none;
+  }
+
+  .tbtn:active,
+  .eq-nudge-btn:active {
+    transform: none;
+  }
+
+  .slider-round,
+  .slider-round:before,
+  .gr-meter > i,
+  .progress > div {
+    transition: none;
+  }
 }
 
 /* Every hint floats over the screen instead of adding a row (1.5.13; transport feedback did since 1.5.11), so showing
@@ -1091,6 +1110,14 @@ body.minibar {
   margin-right: 4px;
 }
 
+.mb .mb-art[hidden] {
+  display: none;
+}
+
+.mb:has(.mb-art[hidden]) {
+  padding-left: 10px;
+}
+
 .mb .mb-text {
   flex: 1;
   min-width: 0;
@@ -1129,6 +1156,11 @@ body.minibar {
 
 .mb .tbtn.jump {
   width: 30px;
+}
+
+.mb .tbtn.jump svg {
+  width: 22px;
+  height: 22px;
 }
 
 .mb .tbtn.jump span {
@@ -1217,7 +1249,7 @@ body.panel .preset-actions {
 }
 
 /* The panel is tall and may be narrow: each slider row becomes two lines, with a full-width slider. */
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) {
+body.panel .eq-row:not(.dyn-row) {
   display: grid;
   grid-template-columns: 40px 1fr 1fr 62px;
   grid-template-areas:
@@ -1227,16 +1259,16 @@ body.panel .eq-row:not(.toggle-row):not(.dyn-row) {
   align-items: center;
 }
 
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .band-tag { grid-area: tag; }
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-label { grid-area: label; width: auto; }
+body.panel .eq-row:not(.dyn-row) .band-tag { grid-area: tag; }
+body.panel .eq-row:not(.dyn-row) .eq-label { grid-area: label; width: auto; }
 /* The panel's first grid line is 16 px tall. Use its existing 4 px row gap for
    the caption's last pixels so the new caption cannot enlarge the grid row. */
 body.panel .eq-row .eq-cut-label { height: 16px; overflow: visible; }
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-val { grid-area: val; width: auto; min-width: 0; }
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-nudge-btn[data-action="down"] { grid-area: down; justify-self: end; }
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-slider,
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-cut-track { grid-area: slider; }
-body.panel .eq-row:not(.toggle-row):not(.dyn-row) .eq-nudge-btn[data-action="up"] { grid-area: up; justify-self: start; }
+body.panel .eq-row:not(.dyn-row) .eq-val { grid-area: val; width: auto; min-width: 0; }
+body.panel .eq-row:not(.dyn-row) .eq-nudge-btn[data-action="down"] { grid-area: down; justify-self: end; }
+body.panel .eq-row:not(.dyn-row) .eq-slider,
+body.panel .eq-row:not(.dyn-row) .eq-cut-track { grid-area: slider; }
+body.panel .eq-row:not(.dyn-row) .eq-nudge-btn[data-action="up"] { grid-area: up; justify-self: start; }
 
 /* Dynamics rows in the panel: name + menu on the first line, the bar under them. */
 body.panel .eq-row.dyn-row {
@@ -1306,10 +1338,6 @@ body.panel .eq-row.dyn-row .gr-meter { grid-area: meter; }
 
   body.panel .progress {
     grid-area: progress;
-  }
-
-  body.panel .status-bar {
-    gap: 8px;
   }
 
   body.panel .eq-pane {

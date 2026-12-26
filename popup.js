@@ -11,9 +11,11 @@ let activePresetBaseline = null;
 let stayOpen = false;
 let currentMovieMode = false;
 let currentMovieOverride = null;
-let currentMovieModeOverride = null;
 let movieAlertText = '';
 let movieAlertTimer = null;
+let lastCapturedTabTitle = null;
+let eqToggleInFlight = false;
+let currentWindowId = null;
 // Dynamics modes (1.5.0, D-01). From 1.5.8 (R-28) Save and Update may store a copy on the preset.
 // The top-level `dynamics` value is still the sound in force. The defaults are the 1.4.0 chain.
 const DYN_DEFAULT = { leveler: 'full', match: false, limiter: 'fast', ceiling: 'clean' };
@@ -40,7 +42,6 @@ const isLongLived = isUndocked || isPanel;        // documents that survive clic
 // Share the responsive panel layout with the fallback window; lifecycle flags stay distinct.
 if (isLongLived) document.body.classList.add('panel');
 
-const BANDS = ['hpf', 'bass', 'mid', 'high', 'comp', 'gain', 'pitch'];
 const THEMES = ['theme-cyan', 'theme-amber', 'theme-synthwave', 'theme-matrix', 'theme-oled'];
 
 // ---------- Band cut model (display only; no audio nodes or parameter writes) ----------
@@ -222,19 +223,34 @@ const bandCuts = Object.fromEntries(['bass', 'mid', 'high'].map((band) => {
 let cutFrameAt = null;
 
 function paintBandCuts() {
-  for (const { caption, normal, tick, slider, state } of Object.values(bandCuts)) {
-    const n = Math.round(state.value);
-    caption.textContent = state.visible ? `cut ${n} dB` : normal;
-    caption.classList.toggle('cutting', state.visible);
-    if (state.visible) {
-      caption.title = `About ${n} dB of this band is being taken back by the leveler, limiter and ceiling right now. Measured from the audio, so it shows only while this band has sound.`;
+  for (const ui of Object.values(bandCuts)) {
+    const { caption, normal, tick, slider, state } = ui;
+    const visible = !!state.visible;
+    const n = visible ? Math.round(state.value) : 0;
+    const left = visible ? (() => {
       const ratio = EqCuts.position(+slider.value, state.value, +slider.min, +slider.max);
       // Range thumbs travel within the track's 7 px end insets (14 px thumb).
-      tick.style.left = `calc(${ratio * 100}% + ${7 - 14 * ratio}px)`;
-    } else {
-      caption.removeAttribute('title');
+      return `calc(${ratio * 100}% + ${7 - 14 * ratio}px)`;
+    })() : '';
+    if (ui.lastVisible === visible && ui.lastN === n && ui.lastLeft === left) continue;
+    if (ui.lastVisible !== visible || ui.lastN !== n) {
+      caption.textContent = visible ? `cut ${n} dB` : normal;
+      if (visible) {
+        caption.title = `About ${n} dB of this band is being taken back by the leveler, limiter and ceiling right now. Measured from the audio, so it shows only while this band has sound.`;
+      } else {
+        caption.removeAttribute('title');
+      }
     }
-    tick.hidden = !state.visible;
+    if (ui.lastVisible !== visible) {
+      caption.classList.toggle('cutting', visible);
+      tick.hidden = !visible;
+    }
+    if (visible && ui.lastLeft !== left) {
+      tick.style.left = left;
+    }
+    ui.lastVisible = visible;
+    ui.lastN = n;
+    ui.lastLeft = left;
   }
 }
 
@@ -265,20 +281,44 @@ const physics = new PhysicsView({
 
 // Live spectrum frames come straight from the offscreen audio document while the EQ is on.
 let frameTimer = null;
-function startFrames() {
-  if (frameTimer) return;
-  frameTimer = setInterval(() => {
-    chrome.runtime.sendMessage({ target: 'offscreen', type: 'GET_AUDIO_FRAME' }, (res) => {
-      if (chrome.runtime.lastError || !res || !res.isCapturing) { physics.setFrame(null); updateMeters(null); updateBandCuts(null); return; }
-      physics.setFrame(res);
-      updateMeters(res.dyn || null);
-      updateBandCuts(res);
-    });
-  }, 66);
+let frameInFlight = false;
+let consecutiveFrameMisses = 0;
+function requestAudioFrame() {
+  if (!isCapturingActive || document.hidden || frameInFlight) return;
+  frameInFlight = true;
+  chrome.runtime.sendMessage({ target: 'offscreen', type: 'GET_AUDIO_FRAME' }, (res) => {
+    frameInFlight = false;
+    if (!isCapturingActive || document.hidden) return;
+    if (chrome.runtime.lastError || !res || !res.isCapturing) {
+      physics.setFrame(null);
+      updateMeters(null);
+      updateBandCuts(null);
+      consecutiveFrameMisses += 1;
+      if (consecutiveFrameMisses >= 2) {
+        consecutiveFrameMisses = 0;
+        reconcileAudioState();
+      }
+      return;
+    }
+    consecutiveFrameMisses = 0;
+    physics.setFrame(res);
+    updateMeters(res.dyn || null);
+    updateBandCuts(res);
+  });
 }
-function stopFrames() {
+function startFrames() {
+  if (frameTimer || document.hidden) return;
+  consecutiveFrameMisses = 0;
+  frameTimer = setInterval(requestAudioFrame, 66);
+}
+function pauseFrames() {
   if (frameTimer) clearInterval(frameTimer);
   frameTimer = null;
+  frameInFlight = false;
+  consecutiveFrameMisses = 0;
+}
+function stopFrames() {
+  pauseFrames();
   physics.setFrame(null);
   updateMeters(null);
   updateBandCuts(null);
@@ -295,13 +335,20 @@ function updateMeters(dyn) {
   for (const [key, m] of Object.entries(meters)) {
     if (!m.bar || !m.val) continue;
     if (!dyn) {
-      m.shown = 0;
-      m.bar.firstElementChild.style.width = '0%';
-      m.bar.classList.remove('warn', 'heavy');
-      m.bar.setAttribute('aria-valuenow', '0');
-      m.bar.removeAttribute('aria-valuetext');
-      m.val.textContent = 'idle';
-      m.val.classList.add('idle');
+      if (m.idle !== true) {
+        m.shown = 0;
+        m.idle = true;
+        m.lastTransform = 'scaleX(0)';
+        m.lastBand = 0;
+        m.lastNow = '0';
+        m.lastText = 'idle';
+        m.bar.firstElementChild.style.transform = 'scaleX(0)';
+        m.bar.classList.remove('warn', 'heavy');
+        m.bar.setAttribute('aria-valuenow', '0');
+        m.bar.removeAttribute('aria-valuetext');
+        m.val.textContent = 'idle';
+        m.val.classList.add('idle');
+      }
       continue;
     }
     const raw = Number(dyn[key === 'comp' ? 'leveler' : key]) || 0;
@@ -310,15 +357,34 @@ function updateMeters(dyn) {
     // so after a short limiter hit the bar still stood at 6 dB while the figure already said 0.0 dB.
     if (size >= m.shown - METER_FALL_PER_FRAME) { m.shown = size; m.sign = raw < 0 ? -1 : 1; }
     else m.shown -= METER_FALL_PER_FRAME;
-    const pct = Math.max(0, Math.min(100, (m.shown / METER_MAX_DB) * 100));
-    m.bar.firstElementChild.style.width = `${pct.toFixed(1)}%`;
-    m.bar.classList.toggle('warn', m.shown >= 3 && m.shown < 8);
-    m.bar.classList.toggle('heavy', m.shown >= 8);
-    m.bar.setAttribute('aria-valuenow', Math.min(METER_MAX_DB, m.shown).toFixed(1));
+    const scale = Math.max(0, Math.min(1, m.shown / METER_MAX_DB));
+    const tf = `scaleX(${scale.toFixed(3)})`;
+    if (m.lastTransform !== tf) {
+      m.lastTransform = tf;
+      m.bar.firstElementChild.style.transform = tf;
+    }
+    const band = m.shown >= 8 ? 2 : (m.shown >= 3 ? 1 : 0);
+    if (m.lastBand !== band) {
+      m.lastBand = band;
+      m.bar.classList.toggle('warn', band === 1);
+      m.bar.classList.toggle('heavy', band === 2);
+    }
+    const nowStr = Math.min(METER_MAX_DB, m.shown).toFixed(1);
+    if (m.lastNow !== nowStr) {
+      m.lastNow = nowStr;
+      m.bar.setAttribute('aria-valuenow', nowStr);
+    }
     const signed = key === 'match' ? (m.sign || 1) * m.shown : -m.shown;
-    m.val.textContent = `${signed > 0.05 ? '+' : signed < -0.05 ? '−' : ''}${Math.abs(signed).toFixed(1)} dB`;
-    m.bar.setAttribute('aria-valuetext', m.val.textContent);
-    m.val.classList.remove('idle');
+    const text = `${signed > 0.05 ? '+' : signed < -0.05 ? '−' : ''}${Math.abs(signed).toFixed(1)} dB`;
+    if (m.lastText !== text) {
+      m.lastText = text;
+      m.val.textContent = text;
+      m.bar.setAttribute('aria-valuetext', text);
+    }
+    if (m.idle !== false) {
+      m.idle = false;
+      m.val.classList.remove('idle');
+    }
   }
   if (dyn && dyn.available === false && !dynUnavailableTold) {
     dynUnavailableTold = true;
@@ -351,6 +417,7 @@ function noteSurfaceEdit() {
 }
 
 function sendDynamicsUpdate(delta) {
+  flushPendingSliderEdit();
   const editAtSend = noteSurfaceEdit();
   const gen = presetUiGen;
   dynamics = normaliseDyn(dynamics);
@@ -375,11 +442,10 @@ if (modeLeveler) modeLeveler.onchange = () => {
 };
 if (modeLimiter) modeLimiter.onchange = () => { dynamics.limiter = modeLimiter.value; sendDynamicsUpdate({ limiter: dynamics.limiter }); };
 if (modeCeiling) modeCeiling.onchange = () => { dynamics.ceiling = modeCeiling.value; sendDynamicsUpdate({ ceiling: dynamics.ceiling }); };
-window.addEventListener('unload', stopFrames);
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { physics.resize(); physics.updateState(); }, 60);
+  resizeTimer = setTimeout(() => { physics.resize(); }, 60);
 });
 
 // Hints float just above the footer (popup.css .hint, 1.5.13), so showing one never makes the screen taller; keep that
@@ -424,10 +490,19 @@ function applyTheme(theme) {
     d.classList.toggle('sel', sel);
     d.setAttribute('aria-pressed', String(sel));
   });
+  if (typeof physics.syncTheme === 'function') physics.syncTheme();
+  if (typeof physics.drawBode === 'function') physics.drawBode();
+  if (!physics.frame && typeof physics.drawIdle === 'function') physics.drawIdle();
   if (minibar.win) syncMinibarTheme();
 }
 
 chrome.storage.local.get('visualTheme', (data) => applyTheme(THEMES.includes(data.visualTheme) ? data.visualTheme : 'theme-cyan'));
+
+if (chrome.windows && typeof chrome.windows.getCurrent === 'function') {
+  chrome.windows.getCurrent((win) => {
+    if (!chrome.runtime.lastError && win && win.id !== undefined) currentWindowId = win.id;
+  });
+}
 
 themeDots.querySelectorAll('.dot').forEach((dot) => {
   dot.onclick = () => {
@@ -491,18 +566,25 @@ chrome.runtime.sendMessage({ type: 'GET_STATE' }, (response) => {
   watchPresetView();
 
   if (query.get('minibar') === '1') {
-    btnMinibar.classList.add('pulse');
-    showHint('Click "Mini bar" here to float it. Chrome only lets it open from this window, and it stays as long as this window is open.', 8000);
+    showMinibarPulseHint('Click "Mini bar" here to float it. Chrome only lets it open from this window, and it stays as long as this window is open.', 8000);
   }
   if (isPanel) {
     chrome.storage.local.get('minibarHint', (d) => {
       if (!d.minibarHint) return;
       chrome.storage.local.remove('minibarHint');
-      btnMinibar.classList.add('pulse');
-      showHint('Click "Mini bar" here to float it. It stays as long as this panel is open.', 8000);
+      showMinibarPulseHint('Click "Mini bar" here to float it. It stays as long as this panel is open.', 8000);
     });
   }
 });
+
+if (isPanel && chrome.storage?.onChanged?.addListener) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.minibarHint?.newValue) {
+      chrome.storage.local.remove('minibarHint');
+      showMinibarPulseHint('Click "Mini bar" here to float it. It stays as long as this panel is open.', 8000);
+    }
+  });
+}
 
 // ---------- Track info polling ----------
 function refreshTrackInfo() {
@@ -519,14 +601,6 @@ function refreshTrackInfo() {
       playerArtist.textContent = 'Reload the media tab';
     }
   });
-  chrome.runtime.sendMessage({ type: 'GET_STATE' }, (res) => {
-    if (!res) return;
-    if (typeof res.isCapturing === 'boolean' && res.isCapturing !== isCapturingActive) {
-      updateEqPowerUI(res.isCapturing, res.capturedTabTitle);
-      physics.updateState(currentParams, res.isCapturing);
-    }
-    if ('movieMode' in res) updateMovieModeUI(res);
-  });
 }
 
 // No media tab is open (1.5.13): say so in the header, which otherwise kept "Connecting…" for as long as the screen was
@@ -538,10 +612,12 @@ function showNoMediaTab() {
   playerTitle.textContent = 'No media tab found';
   playerArtist.textContent = 'Open a music or video tab';
   playerMeta.textContent = '';
-  playerProgressFill.style.width = '0%';
+  playerProgressFill.style.transform = 'scaleX(0)';
   lastArtwork = '';
+  if (typeof lastPlayerUi !== 'undefined') lastPlayerUi = null;
   setArtwork('');
   playIcon.setAttribute('href', '#s-play');
+  if (typeof minibar !== 'undefined' && minibar.win && typeof renderMinibarNoMedia === 'function') renderMinibarNoMedia();
 }
 
 // m:ss, and h:mm:ss from an hour up (films, long sets).
@@ -554,25 +630,39 @@ function formatTime(secs) {
 }
 
 let lastArtwork = null;
+let lastPlayerUi = null;
 function updatePlayerUI(info) {
   if (!info) return;
   const title = info.title || 'Unknown Track';
   const artist = info.artist || 'Unknown Artist';
-  playerTitle.textContent = title;
-  playerArtist.textContent = artist;
-
   const hasTime = typeof info.duration === 'number' && info.duration > 0;
-  playerMeta.textContent = hasTime ? ` · ${formatTime(info.currentTime || 0)} / ${formatTime(info.duration)}` : '';
-  playerProgressFill.style.width = hasTime ? `${Math.max(0, Math.min(100, (info.currentTime / info.duration) * 100))}%` : '0%';
+  const meta = hasTime ? ` · ${formatTime(info.currentTime || 0)} / ${formatTime(info.duration)}` : '';
+  const ratio = hasTime ? Math.max(0, Math.min(1, (info.currentTime || 0) / info.duration)) : 0;
+  const progressTransform = `scaleX(${ratio.toFixed(4)})`;
+  const isPlaying = !!info.isPlaying;
+  const favFound = !!info.favoriteFound;
+  const isFav = favFound && !!info.isFavorite;
+  const prev = lastPlayerUi;
+
+  if (!prev || prev.title !== title) playerTitle.textContent = title;
+  if (!prev || prev.artist !== artist) playerArtist.textContent = artist;
+  if (!prev || prev.meta !== meta) playerMeta.textContent = meta;
+  if (!prev || prev.progressTransform !== progressTransform) playerProgressFill.style.transform = progressTransform;
 
   if (info.artwork !== lastArtwork) {
     lastArtwork = info.artwork;
     setArtwork(info.artwork);
   }
 
-  playIcon.setAttribute('href', info.isPlaying ? '#s-pause' : '#s-play');
-  playerBtnPlay.title = info.isPlaying ? 'Pause' : 'Play';
-  updateHeartUI(info);
+  if (!prev || prev.isPlaying !== isPlaying) {
+    playIcon.setAttribute('href', isPlaying ? '#s-pause' : '#s-play');
+    playerBtnPlay.title = isPlaying ? 'Pause' : 'Play';
+    playerBtnPlay.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+  }
+  if (!prev || prev.favFound !== favFound || prev.isFav !== isFav) {
+    updateHeartUI(info);
+  }
+  lastPlayerUi = { title, artist, meta, progressTransform, isPlaying, favFound, isFav };
   if (minibar.win) renderMinibar(info);
 }
 
@@ -592,20 +682,77 @@ artCover.onerror = () => {
 
 function updateHeartUI(info) {
   const found = !!info.favoriteFound;
+  const on = found && !!info.isFavorite;
   playerBtnFav.classList.toggle('unavailable', !found);
-  playerBtnFav.classList.toggle('on', found && !!info.isFavorite);
+  playerBtnFav.classList.toggle('on', on);
+  playerBtnFav.setAttribute('aria-pressed', String(on));
+  if (!found) playerBtnFav.setAttribute('aria-disabled', 'true');
+  else playerBtnFav.removeAttribute('aria-disabled');
   playerBtnFav.title = !found
     ? "Tidal's heart button was not found on this page, so this can't be changed from here."
-    : (info.isFavorite ? 'In My Collection. Click to remove.' : 'Add to My Collection');
+    : (on ? 'In My Collection. Click to remove.' : 'Add to My Collection');
 }
 
-refreshTrackInfo();
-const trackPollInterval = setInterval(refreshTrackInfo, 1000);
-window.addEventListener('unload', () => clearInterval(trackPollInterval));
+let trackPollInterval = null;
+function startTrackPolling() {
+  if (trackPollInterval) return;
+  trackPollInterval = setInterval(refreshTrackInfo, 1000);
+}
+function pauseTrackPolling() {
+  if (trackPollInterval) {
+    clearInterval(trackPollInterval);
+    trackPollInterval = null;
+  }
+}
+if (!document.hidden) {
+  refreshTrackInfo();
+  startTrackPolling();
+}
+
+let audioReconcileInFlight = false;
+function reconcileAudioState() {
+  if (audioReconcileInFlight) return;
+  audioReconcileInFlight = true;
+  chrome.runtime.sendMessage({ type: 'GET_STATE' }, (res) => {
+    audioReconcileInFlight = false;
+    if (chrome.runtime.lastError || !res) return;
+    if (typeof res.isCapturing === 'boolean') {
+      const wasCapturing = isCapturingActive;
+      const title = res.capturedTabTitle || null;
+      if (res.isCapturing !== wasCapturing || (res.isCapturing && title !== lastCapturedTabTitle)) {
+        updateEqPowerUI(res.isCapturing, title);
+        if (res.isCapturing !== wasCapturing) physics.updateState(currentParams, res.isCapturing);
+      }
+    }
+    if ('movieMode' in res) updateMovieModeUI(res);
+  });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    pauseFrames();
+    if (!minibar.win) pauseTrackPolling();
+  } else {
+    if (isCapturingActive) {
+      startFrames();
+      requestAudioFrame();
+    }
+    startTrackPolling();
+    refreshTrackInfo();
+    reconcileAudioState();
+  }
+});
+window.addEventListener('pagehide', () => {
+  flushPendingSliderEdit();
+  stopFrames();
+  pauseTrackPolling();
+  if (typeof physics.destroy === 'function') physics.destroy();
+});
 
 // ---------- Transport ----------
 function playerCommand(command, after = 250) {
   chrome.runtime.sendMessage({ type: 'FORWARD_PLAYER_COMMAND', command }, (res) => {
+    if (chrome.runtime.lastError) return;
     if (res && res.title) updatePlayerUI(res);
     setTimeout(refreshTrackInfo, after);
   });
@@ -735,6 +882,7 @@ function handleFav() {
     return;
   }
   chrome.runtime.sendMessage({ type: 'FORWARD_PLAYER_COMMAND', command: { type: 'TOGGLE_FAVORITE' } }, (res) => {
+    if (chrome.runtime.lastError) return;
     if (res && res.found === false) showHint("Tidal's heart button was not found in the player bar, so nothing was changed.");
     setTimeout(refreshTrackInfo, 300);
   });
@@ -842,15 +990,12 @@ function syncMoviePresentation() {
   }
 }
 
-const renderMovieModeUI = syncMoviePresentation;
-
 function updateMovieModeUI(res, { checkSavedPitch = false } = {}) {
   if (!res) return;
   const wasMovie = currentMovieMode;
   currentMovieMode = !!res.movieMode;
   if ('movieOverride' in res) {
     currentMovieOverride = res.movieOverride ?? null;
-    currentMovieModeOverride = currentMovieOverride;
   }
   if (!currentMovieMode && movieAlertText) {
     clearTimeout(movieAlertTimer);
@@ -870,10 +1015,13 @@ function updateEqPowerUI(active, tabTitle) {
   toggleEqPower.checked = isCapturingActive;
   if (isCapturingActive) startFrames(); else stopFrames();
   if (isCapturingActive) {
+    if (tabTitle !== undefined) lastCapturedTabTitle = tabTitle || null;
+    const shownTitle = lastCapturedTabTitle;
     eqPowerStatusBadge.className = 'power-badge on';
-    eqPowerStatusBadge.textContent = tabTitle ? `● ON · ${tabTitle}` : '● ON';
-    eqPowerStatusBadge.title = tabTitle ? `Processing the tab "${tabTitle}"` : 'Processing';
+    eqPowerStatusBadge.textContent = shownTitle ? `● ON · ${shownTitle}` : '● ON';
+    eqPowerStatusBadge.title = shownTitle ? `Processing the tab "${shownTitle}"` : 'Processing';
   } else {
+    lastCapturedTabTitle = null;
     eqPowerStatusBadge.className = 'power-badge off';
     eqPowerStatusBadge.textContent = '○ OFF';
     eqPowerStatusBadge.title = '';
@@ -882,22 +1030,36 @@ function updateEqPowerUI(active, tabTitle) {
 }
 
 function handleToggleEqPower() {
+  if (eqToggleInFlight) {
+    toggleEqPower.checked = isCapturingActive;
+    return;
+  }
   const wantActive = !isCapturingActive;
+  eqToggleInFlight = true;
   if (wantActive) {
     // Sent synchronously from the click so Chrome's user-gesture token is still fresh for tabCapture.
     chrome.runtime.sendMessage({ type: 'START_CAPTURE_FOR_TAB' }, (res) => {
-      if (res?.success) {
+      eqToggleInFlight = false;
+      const err = chrome.runtime.lastError;
+      if (!err && res?.success) {
         updateEqPowerUI(true, res.tabTitle);
         updateMovieModeUI(res);
         physics.updateState(currentParams, true);
       } else {
         updateEqPowerUI(false);
-        if (res && 'movieMode' in res) updateMovieModeUI(res);
-        alert(res?.error || 'Could not attach to the audio tab. Make sure Tidal or a music tab is open.');
+        if (!err && res && 'movieMode' in res) updateMovieModeUI(res);
+        alert((!err && res?.error) || err?.message || 'Could not attach to the audio tab. Make sure Tidal or a music tab is open.');
       }
     });
   } else {
     chrome.runtime.sendMessage({ type: 'STOP_CAPTURE' }, (res) => {
+      eqToggleInFlight = false;
+      const err = chrome.runtime.lastError;
+      if (err) {
+        updateEqPowerUI(isCapturingActive);
+        showHint('Could not reach the audio engine. Try again.');
+        return;
+      }
       if (res && res.success === false && res.isCapturing === true) {
         // The engine did not confirm the stop and is still playing (1.5.13): show it on, and say so.
         updateEqPowerUI(true);
@@ -925,27 +1087,54 @@ if (btnMovieMode) {
 toggleEqPower.onchange = () => handleToggleEqPower();
 
 // ---------- Stay open / mini bar ----------
+function showMinibarPulseHint(text, ms = 8000) {
+  if (!btnMinibar) return;
+  btnMinibar.classList.remove('pulse');
+  void btnMinibar.offsetWidth;
+  btnMinibar.classList.add('pulse');
+  showHint(text, ms);
+}
+
 // Hand the screen over to Chrome's side panel (docked beside the page, survives clicks anywhere).
 // Must run inside the click's activation; falls back to the standalone window where there is no side panel.
-async function handOverToPanel({ minibar = false } = {}) {
+async function handOverToPanel({ minibar = false, waitFor = null } = {}) {
   if (chrome.sidePanel && chrome.sidePanel.open) {
     try {
-      if (minibar) await chrome.storage.local.set({ minibarHint: true });
-      const win = await chrome.windows.getCurrent();
-      await chrome.sidePanel.open({ windowId: win.id });
+      let openPromise;
+      let hintPromise = null;
+      if (currentWindowId !== null) {
+        // Invoke sidePanel.open synchronously inside the user gesture before awaiting storage or messages.
+        openPromise = chrome.sidePanel.open({ windowId: currentWindowId });
+        if (minibar) hintPromise = chrome.storage.local.set({ minibarHint: Date.now() });
+      } else {
+        if (minibar) await chrome.storage.local.set({ minibarHint: Date.now() });
+        const win = await chrome.windows.getCurrent();
+        openPromise = chrome.sidePanel.open({ windowId: win.id });
+      }
+      await openPromise;
+      if (hintPromise) await hintPromise;
+      if (waitFor) await waitFor;
       window.close();
       return;
     } catch (e) { /* fall through to the window */ }
   }
-  chrome.runtime.sendMessage({ type: 'OPEN_WINDOW', minibar }, () => window.close());
+  if (waitFor) await waitFor;
+  chrome.runtime.sendMessage({ type: 'OPEN_WINDOW', minibar }, () => {
+    void chrome.runtime.lastError;
+    window.close();
+  });
 }
 
 toggleStayOpen.onchange = () => {
   stayOpen = toggleStayOpen.checked;
-  chrome.runtime.sendMessage({ type: 'SET_STAY_OPEN', on: stayOpen }, () => {
-    // The toolbar popup itself cannot be kept open: move to the side panel now.
-    if (stayOpen && !isLongLived) handOverToPanel();
+  const setPromise = new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: 'SET_STAY_OPEN', on: stayOpen }, () => {
+      void chrome.runtime.lastError;
+      resolve();
+    });
   });
+  // The toolbar popup itself cannot be kept open: move to the side panel now.
+  if (stayOpen && !isLongLived) handOverToPanel({ waitFor: setPromise });
 };
 
 btnMinibar.onclick = () => {
@@ -955,6 +1144,19 @@ btnMinibar.onclick = () => {
 
 // The mini bar is a Document Picture-in-Picture window owned by this (Stay-open) window.
 const minibar = { win: null, els: null };
+let lastMinibarArt = null;
+
+function setMinibarArtwork(url) {
+  const e = minibar.els;
+  if (!e) return;
+  if (url) {
+    e.art.src = url;
+    e.art.hidden = false;
+  } else {
+    e.art.hidden = true;
+    e.art.removeAttribute('src');
+  }
+}
 
 function syncMinibarTheme() {
   if (!minibar.win) return;
@@ -989,27 +1191,41 @@ async function openMinibar() {
   doc.body.innerHTML = `
     <svg width="0" height="0" style="position:absolute" aria-hidden="true">${document.querySelector('svg[aria-hidden]').innerHTML}</svg>
     <div class="mb">
-      <img class="mb-art" id="mb-art" alt="">
+      <img class="mb-art" id="mb-art" alt="" hidden>
       <div class="mb-text"><div class="mb-title" id="mb-title">…</div><div class="mb-artist" id="mb-artist"></div></div>
-      <button class="tbtn heart" id="mb-fav" title="Add to / remove from My Collection"><svg><use href="#s-heart"/></svg></button>
-      <button class="tbtn jump" id="mb-back" title="Back 15 seconds"><svg><use href="#s-back"/></svg><span>15</span></button>
-      <button class="tbtn play" id="mb-play" title="Play / Pause"><svg><use id="mb-play-icon" href="#s-play"/></svg></button>
-      <button class="tbtn jump" id="mb-fwd" title="Forward 30 seconds"><svg><use href="#s-fwd"/></svg><span>30</span></button>
-      <button class="eq-pill off" id="mb-eq" title="Audio EQ on / off">○ EQ</button>
-      <button class="mb-close" id="mb-close" title="Close">✕</button>
+      <button class="tbtn heart" id="mb-fav" aria-label="Favorite track" aria-pressed="false" title="Add to / remove from My Collection"><svg><use href="#s-heart"/></svg></button>
+      <button class="tbtn jump" id="mb-back" aria-label="Back 15 seconds" title="Back 15 seconds"><svg><use href="#s-back"/></svg><span>15</span></button>
+      <button class="tbtn play" id="mb-play" aria-label="Play" title="Play / Pause"><svg><use id="mb-play-icon" href="#s-play"/></svg></button>
+      <button class="tbtn jump" id="mb-fwd" aria-label="Forward 30 seconds" title="Forward 30 seconds"><svg><use href="#s-fwd"/></svg><span>30</span></button>
+      <button class="eq-pill off" id="mb-eq" aria-label="Audio EQ" aria-pressed="false" title="Audio EQ on / off">○ EQ</button>
+      <button class="mb-close" id="mb-close" aria-label="Close mini bar" title="Close">✕</button>
     </div>`;
   const $ = (id) => doc.getElementById(id);
   minibar.win = win;
-  minibar.els = { art: $('mb-art'), title: $('mb-title'), artist: $('mb-artist'), fav: $('mb-fav'), playIcon: $('mb-play-icon'), eq: $('mb-eq') };
+  lastMinibarArt = null;
+  minibar.els = { art: $('mb-art'), title: $('mb-title'), artist: $('mb-artist'), fav: $('mb-fav'), play: $('mb-play'), playIcon: $('mb-play-icon'), eq: $('mb-eq') };
+  minibar.els.art.onerror = () => {
+    const src = minibar.els?.art.getAttribute('src') || '';
+    const smaller = src.includes('/1280x1280.') ? src.replace('/1280x1280.', '/640x640.')
+      : src.includes('/640x640.') ? src.replace('/640x640.', '/320x320.') : '';
+    setMinibarArtwork(smaller);
+  };
   $('mb-play').onclick = handlePlayPause;
   $('mb-back').onclick = () => handleJump(-15);
   $('mb-fwd').onclick = () => handleJump(30);
   $('mb-fav').onclick = handleFav;
   $('mb-eq').onclick = () => handleToggleEqPower();
   $('mb-close').onclick = () => win.close();
-  win.addEventListener('pagehide', () => { minibar.win = null; minibar.els = null; });
+  win.addEventListener('pagehide', () => {
+    minibar.win = null;
+    minibar.els = null;
+    lastMinibarArt = null;
+    if (document.hidden) pauseTrackPolling();
+  });
+  startTrackPolling();
   syncMinibarTheme();
   if (currentTrackInfo) renderMinibar(currentTrackInfo);
+  else if (mediaTabMissing) renderMinibarNoMedia();
   renderMinibarEq();
 }
 
@@ -1018,10 +1234,34 @@ function renderMinibar(info) {
   if (!e) return;
   e.title.textContent = info.title || 'Unknown Track';
   e.artist.textContent = info.artist || '';
-  if (info.artwork) { e.art.src = info.artwork; e.art.style.visibility = 'visible'; } else { e.art.removeAttribute('src'); }
-  e.playIcon.setAttribute('href', info.isPlaying ? '#s-pause' : '#s-play');
-  e.fav.classList.toggle('unavailable', !info.favoriteFound);
-  e.fav.classList.toggle('on', !!info.favoriteFound && !!info.isFavorite);
+  const artUrl = info.artwork || '';
+  if (artUrl !== lastMinibarArt) {
+    lastMinibarArt = artUrl;
+    setMinibarArtwork(artUrl);
+  }
+  const isPlaying = !!info.isPlaying;
+  e.playIcon.setAttribute('href', isPlaying ? '#s-pause' : '#s-play');
+  e.play.title = isPlaying ? 'Pause' : 'Play';
+  e.play.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+  const found = !!info.favoriteFound;
+  const on = found && !!info.isFavorite;
+  e.fav.classList.toggle('unavailable', !found);
+  e.fav.classList.toggle('on', on);
+  e.fav.setAttribute('aria-pressed', String(on));
+  if (!found) e.fav.setAttribute('aria-disabled', 'true');
+  else e.fav.removeAttribute('aria-disabled');
+}
+
+function renderMinibarNoMedia() {
+  const e = minibar.els;
+  if (!e) return;
+  e.title.textContent = 'No media tab found';
+  e.artist.textContent = 'Open a music or video tab';
+  lastMinibarArt = '';
+  setMinibarArtwork('');
+  e.playIcon.setAttribute('href', '#s-play');
+  e.play.title = 'Play';
+  e.play.setAttribute('aria-label', 'Play');
 }
 
 function renderMinibarEq() {
@@ -1029,6 +1269,7 @@ function renderMinibarEq() {
   if (!e) return;
   e.eq.className = `eq-pill ${isCapturingActive ? 'on' : 'off'}`;
   e.eq.textContent = isCapturingActive ? '● EQ' : '○ EQ';
+  e.eq.setAttribute('aria-pressed', String(isCapturingActive));
 }
 
 // ---------- Presets ----------
@@ -1262,6 +1503,7 @@ function handleRefusal(res, gen, editAtSend) {
   refreshPresetCache(res.state);
   const rev = replyRev(res);
   if (res.state && presetUiCurrent(gen) && surfaceEditSeq === editAtSend && rev != null && rev >= viewRev) {
+    cancelPendingSliderEdit();
     paintPresetSnapshot(res.state);
     showHint(STALE_VIEW_HINT);
   }
@@ -1288,11 +1530,12 @@ function hydrateFromAuthoritativeState(gen, done = () => {}) {
 function refreshPresetView() {
   const gen = presetUiGen;
   const editAtSend = surfaceEditSeq;
-  chrome.runtime.sendMessage({ type: 'READ_PRESET_STATE' }, (res) => {
-    if (!res?.success) return;
+  chrome.runtime.sendMessage({ type: 'READ_PRESET_STATE', repair: false }, (res) => {
+    if (chrome.runtime.lastError || !res?.success) return;
     refreshPresetCache(res);
     if (!presetUiCurrent(gen) || surfaceEditSeq !== editAtSend) return;
     if (!Number.isInteger(res.stateRev) || res.stateRev <= viewRev) return;
+    cancelPendingSliderEdit();
     paintPresetSnapshot(res);
   });
 }
@@ -1303,10 +1546,14 @@ function watchPresetView() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') refreshPresetView();
   });
-  window.addEventListener('focus', () => refreshPresetView());
+  window.addEventListener('focus', () => {
+    refreshPresetView();
+    reconcileAudioState();
+  });
 }
 
 function runPresetOperation(message, onPaint = () => {}, hydrateAfterEdit = true) {
+  flushPendingSliderEdit();
   const gen = bumpPresetUi();
   const editAtSend = surfaceEditSeq;
   lockPresetOps();
@@ -1415,23 +1662,6 @@ const fmt = {
   gain: (v) => `${Math.round(parseFloat(v) * 100)}%`,
   pitch: (v) => { const st = parseFloat(v); return `${st > 0 ? '+' : ''}${st.toFixed(1)} st`; }
 };
-const formatPitch = (v) => fmt.pitch(v);
-
-function computeActivePipelineStages() {
-  const byp = currentParams.bypass === true;
-  const sb = bandOff || {};
-  return {
-    pitchOn: !byp && !sb.pitch && !currentMovieMode && Math.abs(currentParams.semitones || 0) >= 0.05,
-    hpfOn: !byp && !sb.hpf,
-    bassOn: !byp && !sb.bass,
-    midOn: !byp && !sb.mid,
-    highOn: !byp && !sb.high,
-    compOn: !byp && !sb.comp,
-    matchOn: !byp && !!dynamics.match,
-    gainOn: !byp && !sb.gain,
-    movieMode: !!currentMovieMode
-  };
-}
 
 function renderBandTags() {
   document.querySelectorAll('.band-tag').forEach((tag) => {
@@ -1479,8 +1709,6 @@ function applyParamsToUI(p) {
   };
   renderBandTags();
 }
-const renderSliders = applyParamsToUI;
-const renderStageBypass = () => renderBandTags();
 
 function getParamsFromUI() {
   return {
@@ -1498,9 +1726,49 @@ function getParamsFromUI() {
   };
 }
 
-function sendAudioParamUpdate(delta) {
-  const editAtSend = noteSurfaceEdit();
-  const gen = presetUiGen;
+const SLIDER_THROTTLE_MS = 60;
+let sliderThrottleTimer = null;
+let pendingSliderDelta = null;
+let lastSliderKey = null;
+let nudgeImmediate = false;
+
+function cancelPendingSliderEdit() {
+  if (sliderThrottleTimer) {
+    clearTimeout(sliderThrottleTimer);
+    sliderThrottleTimer = null;
+  }
+  pendingSliderDelta = null;
+  lastSliderKey = null;
+}
+
+function flushPendingSliderEdit() {
+  if (sliderThrottleTimer) {
+    clearTimeout(sliderThrottleTimer);
+    sliderThrottleTimer = null;
+  }
+  lastSliderKey = null;
+  if (!pendingSliderDelta) return;
+  const delta = pendingSliderDelta;
+  pendingSliderDelta = null;
+  sendAudioParamUpdateNow(delta, { localApplied: true });
+}
+
+function startSliderThrottleWindow() {
+  if (sliderThrottleTimer) clearTimeout(sliderThrottleTimer);
+  sliderThrottleTimer = setTimeout(() => {
+    sliderThrottleTimer = null;
+    if (pendingSliderDelta) {
+      const delta = pendingSliderDelta;
+      pendingSliderDelta = null;
+      sendAudioParamUpdateNow(delta, { localApplied: true });
+      startSliderThrottleWindow();
+    } else {
+      lastSliderKey = null;
+    }
+  }, SLIDER_THROTTLE_MS);
+}
+
+function applyLocalParamDelta(delta) {
   currentParams = getParamsFromUI();
   // Match mergeParamEdit before a Save can read these controls, even with the edit reply pending.
   const patch = delta && typeof delta === 'object' && !Array.isArray(delta) ? delta : {};
@@ -1514,14 +1782,43 @@ function sendAudioParamUpdate(delta) {
   if (typeof patch.bypass === 'boolean') currentParams.bypass = patch.bypass;
   else if (soundEdit) currentParams.bypass = false;
   syncBandCutVisibility();
+  checkPresetModificationState();
+  physics.updateState(currentParams, isCapturingActive);
+}
+
+function sendAudioParamUpdateNow(delta, { localApplied = false } = {}) {
+  const editAtSend = noteSurfaceEdit();
+  const gen = presetUiGen;
+  if (!localApplied) applyLocalParamDelta(delta);
   chrome.runtime.sendMessage({ type: 'EDIT_PARAMS', params: delta, ...viewTag() }, (res) => {
     if (chrome.runtime.lastError) return;
     if (handleRefusal(res, gen, editAtSend)) return;
     noteAccepted(res);
     if (mayPaint(res, gen, editAtSend)) paintPresetSnapshot(res);
   });
-  checkPresetModificationState();
-  physics.updateState(currentParams, isCapturingActive);
+}
+
+function sendAudioParamUpdate(delta) {
+  flushPendingSliderEdit();
+  sendAudioParamUpdateNow(delta);
+}
+
+function sendSliderParamUpdate(delta) {
+  if (nudgeImmediate) {
+    sendAudioParamUpdate(delta);
+    return;
+  }
+  applyLocalParamDelta(delta);
+  const key = Object.keys(delta)[0] || null;
+  if (!sliderThrottleTimer || (key && lastSliderKey && key !== lastSliderKey)) {
+    if (pendingSliderDelta) flushPendingSliderEdit();
+    lastSliderKey = key;
+    sendAudioParamUpdateNow(delta, { localApplied: true });
+    startSliderThrottleWindow();
+    return;
+  }
+  noteSurfaceEdit();
+  pendingSliderDelta = delta;
 }
 
 document.querySelectorAll('button.band-tag').forEach((tag) => {
@@ -1542,11 +1839,10 @@ document.querySelectorAll('button.band-tag').forEach((tag) => {
   };
 });
 
-// Double-click a value: snap to neutral; double-click again: restore.
+// Double-click a value (or press 0 / Backspace on its slider): snap to neutral; repeat to restore.
 function setupValueToggle(valEl, sliderEl, neutralVal, formatFn, onChange) {
   let prevVal = parseFloat(sliderEl.value);
-  valEl.ondblclick = (e) => {
-    e.preventDefault();
+  const toggleNeutral = () => {
     if (presetOpsInFlight) return;
     if (sliderEl === sliderPitch && currentMovieMode) {
       notifyPitchLocked();
@@ -1564,6 +1860,17 @@ function setupValueToggle(valEl, sliderEl, neutralVal, formatFn, onChange) {
     sendAudioParamUpdate({ [key]: parseFloat(sliderEl.value) });
     if (onChange) onChange();
   };
+  valEl.ondblclick = (e) => {
+    e.preventDefault();
+    toggleNeutral();
+  };
+  sliderEl.addEventListener('keydown', (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+    if (e.key === '0' || e.key === 'Backspace') {
+      e.preventDefault();
+      toggleNeutral();
+    }
+  });
 }
 
 setupValueToggle(valBass, sliderBass, 0, fmt.bass);
@@ -1599,11 +1906,11 @@ if (sliderPitch) {
   });
 }
 
-sliderBass.oninput = (e) => { valBass.textContent = fmt.bass(e.target.value); sendAudioParamUpdate({ bass: parseFloat(e.target.value) }); };
-sliderHpf.oninput = (e) => { valHpf.textContent = fmt.hpf(e.target.value); sendAudioParamUpdate({ hpf: parseFloat(e.target.value) }); };
-sliderMid.oninput = (e) => { valMid.textContent = fmt.mid(e.target.value); sendAudioParamUpdate({ mid: parseFloat(e.target.value) }); };
-sliderHigh.oninput = (e) => { valHigh.textContent = fmt.high(e.target.value); sendAudioParamUpdate({ high: parseFloat(e.target.value) }); };
-sliderGain.oninput = (e) => { valGain.textContent = fmt.gain(e.target.value); sendAudioParamUpdate({ gain: parseFloat(e.target.value) }); };
+sliderBass.oninput = (e) => { valBass.textContent = fmt.bass(e.target.value); sendSliderParamUpdate({ bass: parseFloat(e.target.value) }); };
+sliderHpf.oninput = (e) => { valHpf.textContent = fmt.hpf(e.target.value); sendSliderParamUpdate({ hpf: parseFloat(e.target.value) }); };
+sliderMid.oninput = (e) => { valMid.textContent = fmt.mid(e.target.value); sendSliderParamUpdate({ mid: parseFloat(e.target.value) }); };
+sliderHigh.oninput = (e) => { valHigh.textContent = fmt.high(e.target.value); sendSliderParamUpdate({ high: parseFloat(e.target.value) }); };
+sliderGain.oninput = (e) => { valGain.textContent = fmt.gain(e.target.value); sendSliderParamUpdate({ gain: parseFloat(e.target.value) }); };
 sliderPitch.oninput = (e) => {
   if (currentMovieMode) {
     sliderPitch.value = typeof currentParams.semitones === 'number' ? currentParams.semitones : 0;
@@ -1612,8 +1919,11 @@ sliderPitch.oninput = (e) => {
     return;
   }
   valPitch.textContent = fmt.pitch(e.target.value);
-  sendAudioParamUpdate({ semitones: parseFloat(e.target.value) });
+  sendSliderParamUpdate({ semitones: parseFloat(e.target.value) });
 };
+for (const slider of [sliderBass, sliderHpf, sliderMid, sliderHigh, sliderGain, sliderPitch]) {
+  if (slider) slider.onchange = flushPendingSliderEdit;
+}
 
 // − / + nudges; only Pitch supports the 5× finer Shift-click on its native range step.
 document.querySelectorAll('.eq-nudge-btn').forEach(btn => {
@@ -1633,19 +1943,32 @@ document.querySelectorAll('.eq-nudge-btn').forEach(btn => {
     cur = btn.getAttribute('data-action') === 'up' ? Math.min(max, cur + step) : Math.max(min, cur - step);
     const decimals = step < 0.1 ? 2 : (step < 1 ? 1 : 0);
     slider.value = cur.toFixed(decimals);
-    slider.dispatchEvent(new Event('input'));
+    nudgeImmediate = true;
+    try {
+      slider.dispatchEvent(new Event('input'));
+    } finally {
+      nudgeImmediate = false;
+    }
   };
 });
 
 // Hint from the background when the window was opened for the mini bar and already existed.
 chrome.runtime.onMessage.addListener((message) => {
-  if (message && (message.type === 'MOVIE_MODE_CHANGED' || message.type === 'AUDIO_STATE_CHANGED') && 'movieMode' in message) {
+  if (!message) return;
+  if (message.type === 'AUDIO_STATE_CHANGED') {
+    if (typeof message.isCapturing === 'boolean') {
+      const title = 'capturedTabTitle' in message ? message.capturedTabTitle : undefined;
+      const wasCapturing = isCapturingActive;
+      if (message.isCapturing !== wasCapturing || (message.isCapturing && title !== undefined && (title || null) !== lastCapturedTabTitle)) {
+        updateEqPowerUI(message.isCapturing, title);
+        if (message.isCapturing !== wasCapturing) physics.updateState(currentParams, message.isCapturing);
+      }
+    }
+    if ('movieMode' in message) updateMovieModeUI(message);
+  } else if (message.type === 'MOVIE_MODE_CHANGED' && 'movieMode' in message) {
     updateMovieModeUI(message);
   }
-  if (message?.type === 'MINIBAR_HINT' && isLongLived) {
-    btnMinibar.classList.remove('pulse');
-    void btnMinibar.offsetWidth;
-    btnMinibar.classList.add('pulse');
-    showHint('Click "Mini bar" here to float it.', 6000);
+  if (message.type === 'MINIBAR_HINT' && isLongLived) {
+    showMinibarPulseHint('Click "Mini bar" here to float it.', 6000);
   }
 });

@@ -4,17 +4,13 @@
 // element; data-class="x" adds a body class instead) and <script data-variant="a b"> blocks (run in the page). A block
 // without data-variant applies to every variant. Isolated and silent like the harness: temp profile, every host
 // blocked, no audio output. Never point it at a folder you want to keep unchanged by Chrome (use a scratch build).
-import { chromium } from '../tests/node_modules/playwright-core/index.mjs';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSilent } from '../tests/browser/silent.mjs';
+import { launchSilentContext, unpackedId } from '../tests/browser/lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
 const argv = process.argv.slice(2);
 const opt = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
 const [dir, out] = argv.filter((a, i) => !a.startsWith('--') && !(i > 0 && argv[i - 1].startsWith('--')));
@@ -23,21 +19,16 @@ const width = +opt('--width', 360), height = +opt('--height', 1250);
 const inject = opt('--inject', ''), variant = opt('--variant', '');
 
 const extDir = realpathSync(resolve(dir));
-const hex = createHash('sha256').update(extDir).digest('hex').slice(0, 32);
-const EXT_ID = [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+const EXT_ID = unpackedId(extDir);
 
 const profile = mkdtempSync(join(tmpdir(), 'tme-panelshot-'));
-const context = await chromium.launchPersistentContext(profile, {
-  executablePath: CHROME,
-  headless: true,
-  ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
-  args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--allowlisted-extension-id=${EXT_ID}`,
-    '--disable-audio-output', '--host-resolver-rules=MAP * ~NOTFOUND', '--no-proxy-server', '--no-first-run', '--no-default-browser-check'],
+const context = await launchSilentContext(profile, {
+  extDir,
+  extraArgs: [`--allowlisted-extension-id=${EXT_ID}`, '--no-first-run', '--no-default-browser-check'],
   viewport: { width, height },
   deviceScaleFactor: 2
 });
 try {
-  assertSilent(profile);
   const page = await context.newPage();
   await page.goto(`chrome-extension://${EXT_ID}/popup.html?panel=1`);
   await page.waitForTimeout(1500);

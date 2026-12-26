@@ -6,7 +6,6 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = (f) => readFileSync(join(root, f), 'utf8');
@@ -16,12 +15,9 @@ const before = (f) => execFileSync('git', ['show', `febabc2:${f}`], { cwd: root,
 function load(source, fs) {
   const registry = {};
   const posted = [];
-  const ctx = vm.createContext({
-    sampleRate: fs, Math, Float32Array, Float64Array, Int32Array, Infinity,
-    AudioWorkletProcessor: class { constructor() { this.port = { postMessage: (m) => posted.push(m) }; } },
-    registerProcessor: (name, cls) => { registry[name] = cls; }
-  });
-  vm.runInContext(source, ctx);
+  const AudioWorkletProcessor = class { constructor() { this.port = { postMessage: (m) => posted.push(m) }; } };
+  const registerProcessor = (name, cls) => { registry[name] = cls; };
+  new Function('sampleRate', 'AudioWorkletProcessor', 'registerProcessor', source)(fs, AudioWorkletProcessor, registerProcessor);
   return { registry, posted };
 }
 
@@ -30,10 +26,11 @@ function render(proc, fs, seconds, gen, st = 0) {
   const blocks = Math.ceil(seconds * fs / 128);
   const inp = [[new Float32Array(128), new Float32Array(128)]];
   const o = [[new Float32Array(128), new Float32Array(128)]];
+  const params = { semitones: new Float32Array([st]) };
   const L = new Float32Array(blocks * 128), R = new Float32Array(blocks * 128);
   for (let b = 0; b < blocks; b++) {
     for (let n = 0; n < 128; n++) { const [l, r] = gen(b * 128 + n); inp[0][0][n] = l; inp[0][1][n] = r; }
-    proc.process(inp, o, { semitones: new Float32Array([st]) });
+    proc.process(inp, o, params);
     L.set(o[0][0], b * 128); R.set(o[0][1], b * 128);
   }
   return { L, R };
@@ -51,21 +48,35 @@ function levelDb(x, f, fs) {
 }
 
 // The reconstructed (true) peak: 32x band-limited interpolation, 64-tap Blackman-windowed sinc per point.
+// Kernel is constant across every sample/channel, so precompute the 32x64 polyphase table once.
+const TP_OS = 32, TP_HALF = 32, TP_TAPS = 2 * TP_HALF;
+const TP_KERNEL = (() => {
+  const ker = new Float64Array(TP_OS * TP_TAPS);
+  for (let p = 0; p < TP_OS; p++) {
+    const phi = p / TP_OS;
+    const off = p * TP_TAPS;
+    for (let i = 0; i < TP_TAPS; i++) {
+      const k = i - TP_HALF + 1;
+      const t = k - phi;
+      const s = t === 0 ? 1 : Math.sin(Math.PI * t) / (Math.PI * t);
+      const r = (t + TP_HALF) / TP_TAPS;
+      const w = 0.42 - 0.5 * Math.cos(2 * Math.PI * r) + 0.08 * Math.cos(4 * Math.PI * r);
+      ker[off + i] = s * w;
+    }
+  }
+  return ker;
+})();
+
 function truePeak(x) {
-  const OS = 32, HALF = 32;
   let peak = 0;
-  for (let n = HALF; n < x.length - HALF; n++) {
-    for (let p = 0; p < OS; p++) {
-      const phi = p / OS;
+  for (let n = TP_HALF; n < x.length - TP_HALF; n++) {
+    const base = n - TP_HALF + 1;
+    for (let p = 0; p < TP_OS; p++) {
+      const off = p * TP_TAPS;
       let y = 0;
-      for (let k = -HALF + 1; k <= HALF; k++) {
-        const t = k - phi;
-        const s = t === 0 ? 1 : Math.sin(Math.PI * t) / (Math.PI * t);
-        const r = (t + HALF) / (2 * HALF);
-        const w = 0.42 - 0.5 * Math.cos(2 * Math.PI * r) + 0.08 * Math.cos(4 * Math.PI * r);
-        y += x[n + k] * s * w;
-      }
-      if (Math.abs(y) > peak) peak = Math.abs(y);
+      for (let i = 0; i < TP_TAPS; i++) y += x[base + i] * TP_KERNEL[off + i];
+      if (y < 0) y = -y;
+      if (y > peak) peak = y;
     }
   }
   return peak;
@@ -114,7 +125,15 @@ test('look-ahead limiter (1.5.13): with truePeak a 0.9 quarter-rate sine stays a
   // Music-like material: sample peaks still under the 0.93 ceiling, and never above the plain limiter's.
   const fs = 96000;
   const { registry } = load(read('dynamics.worklet.js'), fs);
-  const chord = (i) => { let l = 0, r = 0; for (const f of [130.81, 164.81, 196, 261.63, 523.25, 7040, 11025]) { l += 0.2 * Math.sin(2 * Math.PI * f * i / fs); r += 0.2 * Math.sin(2 * Math.PI * f * i / fs + 1); } return [l, r]; };
+  const chordN = Math.ceil(fs / 128) * 128;
+  const cL = new Float32Array(chordN), cR = new Float32Array(chordN);
+  const chordFreqs = [130.81, 164.81, 196, 261.63, 523.25, 7040, 11025];
+  for (let i = 0; i < chordN; i++) {
+    let l = 0, r = 0;
+    for (const f of chordFreqs) { const ph = 2 * Math.PI * f * i / fs; l += 0.2 * Math.sin(ph); r += 0.2 * Math.sin(ph + 1); }
+    cL[i] = l; cR[i] = r;
+  }
+  const chord = (i) => [cL[i], cR[i]];
   const plain = render(new registry['lookahead-limiter'](), fs, 1, chord);
   const tp = render(new registry['lookahead-limiter']({ processorOptions: { truePeak: true } }), fs, 1, chord);
   for (const ch of ['L', 'R']) {
@@ -123,23 +142,51 @@ test('look-ahead limiter (1.5.13): with truePeak a 0.9 quarter-rate sine stays a
 });
 
 test('pitch (1.5.13): the join search is paced across blocks, so no block does a whole search', () => {
+  const src = read('pitch-shifter.worklet.js');
+  const loaded = new Map();
+  const signals = new Map();
+  const getPitch = (fs) => {
+    if (!loaded.has(fs)) loaded.set(fs, load(src, fs).registry['pitch-shifter']);
+    return loaded.get(fs);
+  };
+  const getSignal = (fs) => {
+    if (!signals.has(fs)) {
+      const blocks = Math.ceil(10 * fs / 128), total = blocks * 128;
+      const L = new Float32Array(total), R = new Float32Array(total);
+      const w1 = 2 * Math.PI * 220 / fs, w2 = 2 * Math.PI * 1500 / fs;
+      for (let i = 0; i < total; i++) {
+        L[i] = 0.1 * Math.sin(w1 * i) + 0.05 * Math.sin(w2 * i);
+        R[i] = 0.1 * Math.sin(w1 * i + 1) + 0.05 * Math.sin(w2 * i + 1);
+      }
+      signals.set(fs, [L, R, blocks]);
+    }
+    return signals.get(fs);
+  };
   for (const [fs, st] of [[96000, 2], [96000, 12], [96000, -12], [48000, 2]]) {
-    const { registry } = load(read('pitch-shifter.worklet.js'), fs);
-    const P = registry['pitch-shifter'];
+    const P = getPitch(fs);
+    const [sigL, sigR, blocks] = getSignal(fs);
     const ovl = Math.round(8 * fs / 1000), maxSeek = Math.round(25 * fs / 1000);
     let scored = 0, worst = 0, searches = 0;
     const orig = P.prototype.searchSome;
-    P.prototype.searchSome = function (upTo, limit) { const d0 = this.srchDone; orig.call(this, upTo, limit); scored += this.srchDone - d0; };
     const origOffset = P.prototype.bestOffset;
+    P.prototype.searchSome = function (upTo, limit) { const d0 = this.srchDone; orig.call(this, upTo, limit); scored += this.srchDone - d0; };
     P.prototype.bestOffset = function (seek) { searches++; return origOffset.call(this, seek); };
-    const p = new P();
-    const inp = [[new Float32Array(128), new Float32Array(128)]];
-    const o = [[new Float32Array(128), new Float32Array(128)]];
-    for (let b = 0; b < Math.ceil(10 * fs / 128); b++) {
-      for (let c = 0; c < 2; c++) for (let n = 0; n < 128; n++) inp[0][c][n] = 0.1 * Math.sin(2 * Math.PI * 220 * (b * 128 + n) / fs + c) + 0.05 * Math.sin(2 * Math.PI * 1500 * (b * 128 + n) / fs);
-      scored = 0;
-      p.process(inp, o, { semitones: new Float32Array([st]) });
-      if (scored > worst) worst = scored;
+    try {
+      const p = new P();
+      const inp = [[new Float32Array(128), new Float32Array(128)]];
+      const o = [[new Float32Array(128), new Float32Array(128)]];
+      const params = { semitones: new Float32Array([st]) };
+      for (let b = 0; b < blocks; b++) {
+        const off = b * 128;
+        inp[0][0].set(sigL.subarray(off, off + 128));
+        inp[0][1].set(sigR.subarray(off, off + 128));
+        scored = 0;
+        p.process(inp, o, params);
+        if (scored > worst) worst = scored;
+      }
+    } finally {
+      P.prototype.searchSome = orig;
+      P.prototype.bestOffset = origOffset;
     }
     assert.ok(searches > 50, `${fs} ${st}: segments were made (${searches})`);
     // 1.5.12 scored all maxSeek offsets (2400 at 96 kHz, ovl products each) in the one block that made a segment.

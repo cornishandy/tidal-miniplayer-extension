@@ -1,10 +1,10 @@
 // Static checks that need no browser: manifest integrity, command wiring, JS syntax.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
@@ -35,8 +35,8 @@ test('permissions have not been broadened', () => {
 });
 
 test('all extension scripts parse', () => {
-  for (const f of readdirSync(root).filter((n) => n.endsWith('.js'))) {
-    execFileSync(process.execPath, ['--check', join(root, f)]);
+  for (const f of readdirSync(root).filter((n) => n.endsWith('.js') && !n.includes(' 2.'))) {
+    new vm.Script(readFileSync(join(root, f), 'utf8'), { filename: f });
   }
 });
 
@@ -158,20 +158,47 @@ function FACTORY_PRESET_VALUES(background) {
   return new Function(`return ${m[1]}`)();
 }
 
-test('every test browser stays isolated and silent: host blocking, no proxy and no audio output outside comments', () => {
+test('every test browser stays isolated and silent: host blocking, no proxy and no audio output outside comments', async () => {
   const code = (f) => readFileSync(join(root, f), 'utf8').split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n');
-  const harness = ['run', 'glitch-check', 'movie-sound-link', 'av-sync-check', 'film-tabs'].map((n) => `tests/browser/${n}.mjs`);
-  for (const f of [...harness, 'tools/panelshot.mjs']) {
-    const src = code(f);
-    for (const flag of ['--host-resolver-rules=MAP', '--no-proxy-server', '--disable-audio-output']) assert.ok(src.includes(flag), `${f} lacks ${flag}`);
+  // Shared helper enforces the flags and verifies the running browser before returning.
+  const lib = code('tests/browser/lib.mjs');
+  for (const flag of ['--host-resolver-rules=MAP', '--no-proxy-server', '--disable-audio-output', '--mute-audio']) {
+    assert.ok(lib.includes(flag), `tests/browser/lib.mjs lacks ${flag}`);
   }
-  // The flag is also read back from the running browser before anything plays (1.5.14): Playwright drops every flag named
-  // in ignoreDefaultArgs, the caller's own copy included, which is how --mute-audio had been missing all along.
-  for (const f of harness) {
+  assert.ok(lib.indexOf('assertSilent(') > lib.indexOf('launchPersistentContext('), 'tests/browser/lib.mjs does not verify assertSilent() after launchPersistentContext()');
+
+  const playwrightLaunchers = ['run', 'glitch-check', 'movie-sound-link', 'film-tabs', 'av-sync-check', 'bass-modes']
+    .map((n) => `tests/browser/${n}.mjs`);
+  const spawnLaunchers = ['tests/browser/progress-layout.mjs'];
+  const allBrowserScripts = readdirSync(join(root, 'tests/browser'))
+    .filter((n) => n.endsWith('.mjs') && !n.includes(' 2.') && !['lib.mjs', 'silent.mjs'].includes(n))
+    .map((n) => `tests/browser/${n}`)
+    .sort();
+  assert.deepEqual(allBrowserScripts, [...playwrightLaunchers, ...spawnLaunchers].sort(), 'every browser script in tests/browser/ must be covered by the silence guard');
+
+  for (const f of [...playwrightLaunchers, 'tools/panelshot.mjs']) {
     const src = code(f);
-    assert.ok(src.indexOf('assertSilent(') > src.indexOf('launchPersistentContext('), `${f} does not check that its browser is silent`);
+    assert.ok(src.includes('launchSilentContext('), `${f} must launch via launchSilentContext()`);
+    assert.ok(!src.includes('launchPersistentContext('), `${f} must not bypass launchSilentContext()`);
+  }
+  for (const f of spawnLaunchers) {
+    const src = code(f);
+    assert.ok(src.includes('silentLaunchArgs('), `${f} must build Chrome args via silentLaunchArgs()`);
+    assert.ok(src.indexOf('assertSilent(') > src.indexOf('spawn('), `${f} must check assertSilent() after spawn()`);
   }
   assert.ok(code('tools/diagramshot.mjs').includes('--no-proxy-server'));
+
+  // Behavioral check of silentLaunchArgs(): required flags enforced, unsafe host overrides rejected.
+  const { silentLaunchArgs } = await import('../browser/lib.mjs');
+  const defArgs = silentLaunchArgs('/tmp/tme-fake-ext');
+  for (const flag of ['--disable-extensions-except=/tmp/tme-fake-ext', '--load-extension=/tmp/tme-fake-ext', '--disable-audio-output', '--no-proxy-server', '--host-resolver-rules=MAP * ~NOTFOUND']) {
+    assert.ok(defArgs.includes(flag), `silentLaunchArgs missing ${flag}`);
+  }
+  assert.ok(!defArgs.includes('--mute-audio'), 'silentLaunchArgs must not pass --mute-audio');
+  const localArgs = silentLaunchArgs('/tmp/tme-fake-ext', ['--host-resolver-rules=MAP tidal.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']);
+  assert.ok(localArgs.includes('--host-resolver-rules=MAP tidal.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'));
+  assert.throws(() => silentLaunchArgs('/tmp/tme-fake-ext', ['--host-resolver-rules=MAP example.com 1.2.3.4, MAP * ~NOTFOUND']), /unsafe/);
+  assert.throws(() => silentLaunchArgs('/tmp/tme-fake-ext', ['--host-resolver-rules=MAP tidal.com 127.0.0.1']), /MAP \* ~NOTFOUND/);
 });
 
 test('the Movie Sound link (1.5.7) runs only on the Movie Sound page, in the isolated world, and only reads storage', () => {

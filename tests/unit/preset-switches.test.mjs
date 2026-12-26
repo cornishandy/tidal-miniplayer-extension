@@ -11,6 +11,8 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const backgroundSrc = readFileSync(join(root, 'background.js'), 'utf8');
 const linkSrc = readFileSync(join(root, 'movie-sound-link.js'), 'utf8');
 const ORIGIN = 'http://127.0.0.1:8791';
+const tick = () => new Promise((r) => setImmediate(r));
+async function drain(n = 25) { for (let i = 0; i < n; i++) await tick(); }
 
 const EQ = { bass: 3, hpf: 20, mid: 1, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false };
 const MOVIE = { leveler: 'bass', match: true, limiter: 'lookahead', ceiling: 'warm' };
@@ -120,11 +122,11 @@ function loadBackground() {
     hold(v) { holdSets = v; },
     releaseOneSet() { const w = setWaiters.shift(); if (w) w(); },
     setOffscreen(v) { offscreenOpen = v; },
-    install: () => onInstalled(),
+    install: (details) => onInstalled(details),
     // MV3 stops an idle worker; the next message starts a fresh one. Memory (the write queue) is gone,
     // chrome.storage is not.
-    async restart() { sandbox = boot(); this.sandbox = sandbox; await new Promise((r) => setTimeout(r, 30)); },
-    async ready() { await new Promise((r) => setTimeout(r, 30)); }
+    async restart() { sandbox = boot(); this.sandbox = sandbox; await drain(); },
+    async ready() { await drain(); }
   };
 }
 
@@ -752,6 +754,9 @@ function openPopup(bg, search = '') {
       for (const fn of docListeners.visibilitychange || []) fn();
       for (const fn of winListeners.focus || []) fn();
     },
+    pagehide() {
+      for (const fn of winListeners.pagehide || []) fn();
+    },
     async idle() {
       for (let i = 0; i < 30; i++) {
         if (pending.size) await Promise.all([...pending]);
@@ -1311,9 +1316,12 @@ test('a drag across a refusal converges on the fresh view, and storage never mix
   await q.idle();
   const afterPick = snapshot(bg.local);
   const mark = bg.localSets.length;
-  // One message per input event, all sent before the first reply comes back.
+  // One message per spaced input event, all sent before the first reply comes back.
   p.held.add('EDIT_PARAMS');
-  for (const v of [10, 11, 12]) p.slider('bass', v);
+  for (const v of [10, 11, 12]) {
+    p.slider('bass', v);
+    p.advance(60);
+  }
   await p.idle();
   await link.advance(200);
   assert.equal(p.replies.length, 3);
@@ -1365,6 +1373,7 @@ test('the last writer keeps writing across a worker restart; a screen that is ou
   const before = bg.sandbox;
   await bg.restart();
   assert.notEqual(bg.sandbox, before);
+  p.advance(60);
   p.slider('bass', 6);
   await p.idle();
   assert.equal(p.sent.at(-1).viewRev, 0);
@@ -1475,6 +1484,7 @@ test('neither an unpainted refresh read nor an unpainted refusal makes a screen 
   await p.idle();
   assert.equal(p.state().name, 'A');
   assert.equal(p.run('viewRev'), 0);
+  p.advance(60);
   p.slider('bass', 11);
   await p.idle();
   // The first refusal arrives after a newer edit: not painted either.
@@ -1482,6 +1492,7 @@ test('neither an unpainted refresh read nor an unpainted refusal makes a screen 
   await p.idle();
   assert.equal(p.state().params.bass, 11);
   assert.equal(p.run('viewRev'), 0);
+  p.advance(60);
   p.slider('bass', 12);
   await p.idle();
   assert.equal(bg.localSets.length, mark, 'every edit from the view that was never painted is refused');
@@ -2108,4 +2119,150 @@ test('filter modes round trip through Save, factory EQ, Update and legacy engine
   assert.equal(bg.local.presets.Cinema.bassShape, 'deep');
   assert.equal(bg.local.presets.Cinema.dynamics.bassGuard, undefined);
   assert.match(p.state().badge, /Saved/);
+});
+
+// ---------- Release A: READ_PRESET_STATE repair flag, preset name hardening, clean onInstalled ----------
+
+test('READ_PRESET_STATE with repair: false skips tellOffscreen while default and repair: true still repair', async () => {
+  const bg = await seedSurfaces();
+  bg.setOffscreen(true);
+  const before = bg.offscreenMsgs.length;
+  const readOnly = await bg.send({ type: 'READ_PRESET_STATE', repair: false });
+  assert.equal(readOnly.success, true);
+  assert.equal(readOnly.currentPreset, 'A');
+  assert.equal(readOnly.currentParams.bass, 1);
+  assert.deepEqual(readOnly.dynamics, MOVIE);
+  assert.equal(bg.offscreenMsgs.length, before, 'repair: false must not call tellOffscreen');
+
+  const defaulted = await bg.send({ type: 'READ_PRESET_STATE' });
+  assert.equal(defaulted.success, true);
+  assert.equal(defaulted.applied, true);
+  assert.deepEqual(bg.offscreenMsgs.slice(before).map((m) => m.type), ['UPDATE_AUDIO_PARAMS', 'SET_DYNAMICS']);
+
+  const mark = bg.offscreenMsgs.length;
+  const explicit = await bg.send({ type: 'READ_PRESET_STATE', repair: true });
+  assert.equal(explicit.success, true);
+  assert.equal(explicit.applied, true);
+  assert.deepEqual(bg.offscreenMsgs.slice(mark).map((m) => m.type), ['UPDATE_AUDIO_PARAMS', 'SET_DYNAMICS']);
+});
+
+test('DELETE_PRESET rejects factory names and SAVE/UPDATE/DELETE reject empty, whitespace or non-string names', async () => {
+  const bg = await seedSurfaces();
+  bg.local.presets = { ...snapshot(FACTORIES), Custom: { ...EQ } };
+  const before = snapshot(bg.local);
+  const setsBefore = bg.localSets.length;
+
+  for (const name of [...Object.keys(FACTORIES), 'flat (bypass)', '  Punchy Bass & Clarity  ']) {
+    const res = await bg.send({ type: 'DELETE_PRESET', name, ...viewOf(bg) });
+    assert.deepEqual(res, { success: false, error: 'factory-name' }, String(name));
+  }
+  for (const bad of ['', '   ', '\t\n', null, undefined, 42, {}]) {
+    for (const type of ['SAVE_PRESET', 'UPDATE_PRESET', 'DELETE_PRESET']) {
+      const res = await bg.send({ type, name: bad, params: EQ, dynamics: MOVIE, ...viewOf(bg) });
+      assert.deepEqual(res, { success: false, error: 'invalid-name' }, `${type} ${String(bad)}`);
+    }
+  }
+  assert.equal(bg.localSets.length, setsBefore, 'rejected preset ops must write nothing');
+  assert.deepEqual(bg.local, before);
+});
+
+test('UPDATE_PRESET preserves exact legacy preset name with trailing space without overwriting trimmed sibling', async () => {
+  const bg = await seedSurfaces();
+  bg.local.presets = { ...snapshot(FACTORIES), Custom: { ...EQ, bass: 3 }, 'Custom ': { ...EQ, bass: 5 } };
+  bg.local.currentPreset = 'Custom ';
+  bg.local.currentParams = { ...EQ, bass: 5 };
+  const res = await bg.send({ type: 'UPDATE_PRESET', name: 'Custom ', params: { ...EQ, bass: 12 }, ...viewOf(bg) });
+  assert.equal(res.savedName, 'Custom ');
+  assert.equal(bg.local.presets.Custom.bass, 3, 'sibling preset Custom must not be overwritten');
+  assert.equal(bg.local.presets['Custom '].bass, 12, 'legacy preset Custom  must update in place');
+  const del = await bg.send({ type: 'DELETE_PRESET', name: 'Custom ', ...viewOf(bg) });
+  assert.equal(del.success, true);
+  assert.equal(bg.local.presets.Custom.bass, 3, 'deleting Custom  must not remove Custom');
+  assert.equal('Custom ' in bg.local.presets, false);
+});
+
+test('onInstalled skips rewriting presets on reload when complete and re-injects movie-sound-link into open Movie Sound tabs', async () => {
+  const bg = await seedSurfaces();
+  bg.local.presets = { ...snapshot(FACTORIES), Custom: { ...EQ, bass: 11 } };
+  bg.local.currentPreset = 'Custom';
+  bg.local.currentParams = { ...EQ, bass: 11 };
+  const injected = [];
+  bg.chrome.tabs.query = async () => [
+    { id: 10, url: 'http://127.0.0.1:8791/' },
+    { id: 11, url: 'http://127.0.0.1:8791/player?x=1' },
+    { id: 12, url: 'http://127.0.0.1:87910/' },
+    { id: 13, url: 'https://listen.tidal.com/' }
+  ];
+  bg.chrome.scripting.executeScript = async (req) => { injected.push(req); return []; };
+  const setsBefore = bg.localSets.length;
+  await bg.install({ reason: 'update' });
+  assert.equal(bg.localSets.length, setsBefore, 'reload with all factory presets present must not rewrite presets');
+  assert.deepEqual(injected.map((r) => ({ tabId: r.target.tabId, files: [...r.files] })), [
+    { tabId: 10, files: ['movie-sound-link.js'] },
+    { tabId: 11, files: ['movie-sound-link.js'] }
+  ]);
+  // chrome_update must NOT re-inject a duplicate copy into already-running Movie Sound tabs.
+  injected.length = 0;
+  await bg.install({ reason: 'chrome_update' });
+  assert.equal(injected.length, 0, 'chrome_update must not re-inject movie-sound-link.js');
+});
+
+test('rapid slider drags coalesce to 60 ms leading+trailing sends and always flush final value on timer, change, save, and pagehide', async () => {
+  const bg = await seedSurfaces();
+  const p = openPopup(bg);
+  await p.idle();
+  const link = attachLink(bg.chrome);
+  link.ask();
+  await link.advance(0);
+
+  // 1. Rapid drag: first value sends synchronously, intermediates coalesce, final value flushes at 60 ms.
+  const editsBefore = p.sent.filter((m) => m.type === 'EDIT_PARAMS').length;
+  for (const v of [4, 5, 6, 7, 8]) p.slider('bass', v);
+  await p.idle();
+  assert.equal(p.state().params.bass, 8, 'local UI reflects latest drag position immediately');
+  assert.deepEqual(
+    p.sent.filter((m) => m.type === 'EDIT_PARAMS').slice(editsBefore).map((m) => m.params),
+    [{ bass: 4 }],
+    'only the leading value sent synchronously within the 60 ms window'
+  );
+  p.advance(60);
+  await p.idle();
+  await link.advance(100);
+  assert.deepEqual(
+    p.sent.filter((m) => m.type === 'EDIT_PARAMS').slice(editsBefore).map((m) => m.params),
+    [{ bass: 4 }, { bass: 8 }],
+    'coalesced trailing value flushes after 60 ms'
+  );
+  assert.equal(bg.local.currentParams.bass, 8);
+  assert.equal(settingsOf(link).at(-1).currentParams.bass, 8);
+  p.advance(60); // clear trailing cooldown window
+
+  // 2. Pointer release (`change`) flushes pending delta synchronously without waiting 60 ms.
+  const midMark = p.sent.filter((m) => m.type === 'EDIT_PARAMS').length;
+  for (const v of [2, 3, 4]) p.slider('mid', v);
+  p.get('slider-mid').onchange();
+  await p.idle();
+  assert.deepEqual(
+    p.sent.filter((m) => m.type === 'EDIT_PARAMS').slice(midMark).map((m) => m.params),
+    [{ mid: 2 }, { mid: 4 }]
+  );
+  assert.equal(bg.local.currentParams.mid, 4);
+
+  // 3. `pagehide` flushes pending delta synchronously before popup closes.
+  const highMark = p.sent.filter((m) => m.type === 'EDIT_PARAMS').length;
+  for (const v of [1, 2, 3]) p.slider('high', v);
+  p.pagehide();
+  await p.idle();
+  assert.deepEqual(
+    p.sent.filter((m) => m.type === 'EDIT_PARAMS').slice(highMark).map((m) => m.params),
+    [{ high: 1 }, { high: 3 }]
+  );
+  assert.equal(bg.local.currentParams.high, 3);
+
+  // 4. Preset Save flushes pending slider delta synchronously and saves the final value.
+  for (const v of [10, 11]) p.slider('bass', v);
+  p.save('Coalesced drag');
+  await p.idle();
+  assert.equal(bg.local.presets['Coalesced drag'].bass, 11);
+  assert.equal(bg.local.currentParams.bass, 11);
 });

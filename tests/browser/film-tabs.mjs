@@ -6,24 +6,20 @@
 // `player.test` stands for the other site an embedded player usually lives on; .test names never belong to anyone.
 //
 // Usage: node browser/film-tabs.mjs <builtDir> [--only name,name]
-import { chromium } from 'playwright-core';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSilent } from './silent.mjs';
+import { evalExtensionDoc, launchSilentContext, unpackedId } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extDir = realpathSync(resolve(process.argv[2] || join(here, '../../build/unpacked')));
 const onlyAt = process.argv.indexOf('--only');
 const only = onlyAt > 0 ? process.argv[onlyAt + 1].split(',') : null;
 const FFMPEG = process.env.FFMPEG_BIN || '/opt/homebrew/bin/ffmpeg';
-const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-const EXT_ID = [...createHash('sha256').update(extDir).digest('hex').slice(0, 32)].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
+const EXT_ID = unpackedId(extDir);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const work = mkdtempSync(join(tmpdir(), 'tme-films-'));
@@ -63,32 +59,28 @@ const embed = (src, more = '') => `${SITE}/embed.html?src=${encodeURIComponent(s
 
 const profile = join(work, 'profile');
 const DEBUG_PORT = 9300 + Math.floor(Math.random() * 500);
-const context = await chromium.launchPersistentContext(profile, {
-  executablePath: CHROME, headless: true, ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
-  args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--allowlisted-extension-id=${EXT_ID}`,
-    '--disable-audio-output', // no output device at all; --mute-audio would also silence what tab capture hears (silent.mjs)
-    '--autoplay-policy=no-user-gesture-required', '--host-resolver-rules=MAP player.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    '--no-proxy-server', '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter', `--remote-debugging-port=${DEBUG_PORT}`,
-    '--no-first-run', '--no-default-browser-check'],
+const context = await launchSilentContext(profile, {
+  extDir,
+  extraArgs: [
+    `--allowlisted-extension-id=${EXT_ID}`,
+    '--autoplay-policy=no-user-gesture-required',
+    '--host-resolver-rules=MAP player.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--no-first-run',
+    '--no-default-browser-check'
+  ],
   viewport: { width: 1000, height: 700 }
 });
 
 const results = [];
 try {
-  assertSilent(profile);
   const sw = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 20000 });
   const engine = async (expression) => {
-    const list = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
-    const t = list.find((x) => x.url === `chrome-extension://${EXT_ID}/offscreen.html`);
-    if (!t) return null;
-    const ws = new WebSocket(t.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-    const reply = new Promise((r) => { ws.onmessage = (m) => r(JSON.parse(m.data)); });
-    ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-    const msg = await reply;
-    ws.close();
-    if (msg.result?.exceptionDetails) throw new Error(msg.result.exceptionDetails.exception?.description || msg.result.exceptionDetails.text);
-    return msg.result?.result?.value;
+    const r = await evalExtensionDoc(DEBUG_PORT, EXT_ID, 'offscreen.html', expression);
+    if (r.missing) return null;
+    if (r.error) throw new Error(r.error);
+    return r.value;
   };
   const panel = await context.newPage();
   await panel.goto(`chrome-extension://${EXT_ID}/popup.html`);

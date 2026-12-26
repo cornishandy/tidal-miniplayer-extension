@@ -5,7 +5,8 @@
   "description": "Isolated browser/unit test harness. Not part of the extension build.",
   "scripts": {
     "test": "node --test unit/",
-    "test:browser": "node browser/run.mjs"
+    "test:browser": "node browser/run.mjs",
+    "bench": "node ../tools/worklet-bench.mjs 5 48000,96000"
   },
   "devDependencies": {
     "playwright-core": "1.63.0"

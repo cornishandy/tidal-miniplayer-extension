@@ -94,9 +94,9 @@
           <div class="eq-row" data-band="pitch">
             <button class="band-tag" aria-pressed="true" data-band="pitch" title="Pitch on. Click to switch it off (0 st) without losing the value.">PITCH</button>
             <div class="eq-label" title="Key shift, −12 to +12 semitones: the pitch moves, the speed stays the same. Clean within a few semitones; further out, long notes warble a little. Applies while the EQ is on. First in the chain, so the tone controls work on what you hear.">Pitch <small>key, same speed</small></div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-pitch" data-step="0.5" title="−0.5 semitone (Shift: −0.1)">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-pitch" data-step="0.5" aria-label="Decrease Pitch" title="−0.5 semitone (Shift: −0.1)">−</button>
             <input type="range" id="slider-pitch" class="eq-slider" aria-label="Pitch, semitones" min="-12" max="12" step="0.1" value="0">
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-pitch" data-step="0.5" title="+0.5 semitone (Shift: +0.1)">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-pitch" data-step="0.5" aria-label="Increase Pitch" title="+0.5 semitone (Shift: +0.1)">+</button>
             <span class="eq-val" id="val-pitch" title="Double-click: neutral / restore">0.0 st</span>
           </div>
 
@@ -105,9 +105,9 @@
             <div class="eq-label filter-label" title="Cut rumble below the selected frequency. HPF rolls off at 12 dB per octave. Steep HPF doubles that to 24 dB per octave.">
               <select class="filter-select" id="mode-hpf" aria-label="High-pass filter slope"><option value="12">HPF</option><option value="24">Steep HPF</option></select><small>anti-distort</small>
             </div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-hpf" data-step="5" title="−5 Hz">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-hpf" data-step="5" aria-label="Decrease High-pass filter" title="−5 Hz">−</button>
             <input type="range" id="slider-hpf" class="eq-slider" aria-label="High-pass filter, Hz" min="20" max="200" step="5" value="30">
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-hpf" data-step="5" title="+5 Hz">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-hpf" data-step="5" aria-label="Increase High-pass filter" title="+5 Hz">+</button>
             <span class="eq-val" id="val-hpf" title="Double-click: neutral / restore">30 Hz</span>
           </div>
 
@@ -116,27 +116,27 @@
             <div class="eq-label eq-cut-label filter-label" title="Bass Boost uses the original 120 Hz shelf. Tight Bass keeps the punch with less boost near 200 Hz. Deep Bass puts more of the boost below 80 Hz.">
               <select class="filter-select" id="mode-bass" aria-label="Bass shape"><option value="classic">Bass Boost</option><option value="tight">Tight Bass</option><option value="deep">Deep Bass</option></select><small id="cut-bass"></small>
             </div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-bass" data-step="0.5" title="−0.5 dB">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-bass" data-step="0.5" aria-label="Decrease Bass Boost" title="−0.5 dB">−</button>
             <span class="eq-cut-track"><input type="range" id="slider-bass" class="eq-slider" aria-label="Bass Boost, dB" min="0" max="56" step="0.5" value="5.0"><i id="cut-tick-bass" class="eq-cut-tick" aria-hidden="true" hidden></i></span>
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-bass" data-step="0.5" title="+0.5 dB">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-bass" data-step="0.5" aria-label="Increase Bass Boost" title="+0.5 dB">+</button>
             <span class="eq-val" id="val-bass" title="Double-click: neutral / restore">+5.0 dB</span>
           </div>
 
           <div class="eq-row" data-band="mid">
             <button class="band-tag" aria-pressed="true" data-band="mid" title="Mid on. Click to switch it off without losing the value.">MID</button>
             <div class="eq-label eq-cut-label" title="Peaking filter at 1 kHz (Q 0.8): vocal presence and body, −24 to +24 dB. Large boosts can make the leveler and limiter work hard."><span>Mid</span><small id="cut-mid">vocals / body</small></div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-mid" data-step="0.5" title="−0.5 dB">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-mid" data-step="0.5" aria-label="Decrease Mid" title="−0.5 dB">−</button>
             <span class="eq-cut-track"><input type="range" id="slider-mid" class="eq-slider" aria-label="Mid, dB" min="-24" max="24" step="0.5" value="1.5"><i id="cut-tick-mid" class="eq-cut-tick" aria-hidden="true" hidden></i></span>
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-mid" data-step="0.5" title="+0.5 dB">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-mid" data-step="0.5" aria-label="Increase Mid" title="+0.5 dB">+</button>
             <span class="eq-val" id="val-mid" title="Double-click: neutral / restore">+1.5 dB</span>
           </div>
 
           <div class="eq-row" data-band="high">
             <button class="band-tag" aria-pressed="true" data-band="high" title="High on. Click to switch it off without losing the value.">HI</button>
             <div class="eq-label eq-cut-label" title="High-shelf filter at 5 kHz: air and sparkle, −24 to +24 dB. Large boosts can make the leveler and limiter work hard, and add fizz."><span>High</span><small id="cut-high">sparkle</small></div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-high" data-step="0.5" title="−0.5 dB">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-high" data-step="0.5" aria-label="Decrease High" title="−0.5 dB">−</button>
             <span class="eq-cut-track"><input type="range" id="slider-high" class="eq-slider" aria-label="High, dB" min="-24" max="24" step="0.5" value="2.0"><i id="cut-tick-high" class="eq-cut-tick" aria-hidden="true" hidden></i></span>
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-high" data-step="0.5" title="+0.5 dB">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-high" data-step="0.5" aria-label="Increase High" title="+0.5 dB">+</button>
             <span class="eq-val" id="val-high" title="Double-click: neutral / restore">+2.0 dB</span>
           </div>
 
@@ -157,9 +157,9 @@
           <div class="eq-row" data-band="gain">
             <button class="band-tag" aria-pressed="true" data-band="gain" title="Master volume on. Click to switch it off (100 %) without losing the value.">VOL</button>
             <div class="eq-label" title="Output gain, 50 % to 250 %, before the safety limiter. 100 % is unity.">Master Volume</div>
-            <button class="eq-nudge-btn" data-action="down" data-target="slider-gain" data-step="0.05" title="−5 %">−</button>
+            <button class="eq-nudge-btn" data-action="down" data-target="slider-gain" data-step="0.05" aria-label="Decrease Master Volume" title="−5 %">−</button>
             <input type="range" id="slider-gain" class="eq-slider" aria-label="Master Volume, percent" min="0.5" max="2.5" step="0.05" value="1.0">
-            <button class="eq-nudge-btn" data-action="up" data-target="slider-gain" data-step="0.05" title="+5 %">+</button>
+            <button class="eq-nudge-btn" data-action="up" data-target="slider-gain" data-step="0.05" aria-label="Increase Master Volume" title="+5 %">+</button>
             <span class="eq-val" id="val-gain" title="Double-click: neutral / restore">100%</span>
           </div>
 
@@ -186,13 +186,13 @@
           <b>Stay open</b>
         </label>
         <div class="dots" id="theme-dots" title="Theme">
-          <button class="dot" aria-pressed="false" data-theme="theme-cyan" style="background:#00e5ff" title="Cyan"></button>
-          <button class="dot" aria-pressed="false" data-theme="theme-amber" style="background:#ff9d00" title="Amber"></button>
-          <button class="dot" aria-pressed="false" data-theme="theme-synthwave" style="background:#ff007f" title="Synthwave"></button>
-          <button class="dot" aria-pressed="false" data-theme="theme-matrix" style="background:#00ff66" title="Matrix"></button>
-          <button class="dot" aria-pressed="false" data-theme="theme-oled" style="background:#b388ff" title="OLED"></button>
+          <button class="dot" aria-pressed="false" aria-label="Cyan theme" data-theme="theme-cyan" style="background:#00e5ff" title="Cyan"></button>
+          <button class="dot" aria-pressed="false" aria-label="Amber theme" data-theme="theme-amber" style="background:#ff9d00" title="Amber"></button>
+          <button class="dot" aria-pressed="false" aria-label="Synthwave theme" data-theme="theme-synthwave" style="background:#ff007f" title="Synthwave"></button>
+          <button class="dot" aria-pressed="false" aria-label="Matrix theme" data-theme="theme-matrix" style="background:#00ff66" title="Matrix"></button>
+          <button class="dot" aria-pressed="false" aria-label="OLED theme" data-theme="theme-oled" style="background:#b388ff" title="OLED"></button>
         </div>
-        <button id="btn-minibar" class="link" title="Float a small always-on-top bar over every app (opens from the side panel or the window)">Mini bar ▣</button>
+        <button id="btn-minibar" class="link" title="Float a small always-on-top bar over every app (opens from the side panel or the window)">Mini bar <span aria-hidden="true">▣</span></button>
       </footer>
       <div class="hint" id="hint" role="status" aria-live="polite" hidden></div>
     </div>

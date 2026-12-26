@@ -10,10 +10,8 @@
 //     silent.mjs proves the flag is on the running browser before anything plays (and says why --mute-audio cannot help).
 //   * Only synthetic fixtures (generated sine tones, fake Tidal DOM) are used.
 //
-// Usage: node browser/run.mjs <unpackedDir> [--label name] [--software-rendering]
-import { chromium } from 'playwright-core';
+// Usage: node browser/run.mjs <unpackedDir> [--label name] [--only regex] [--software-rendering]
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
@@ -21,23 +19,21 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSilent } from './silent.mjs';
+import { defaultResultsDir, evalExtensionDoc as evalExtensionDocOnPort, launchSilentContext, unpackedId } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extDir = realpathSync(resolve(process.argv[2] || join(here, '../../build/unpacked')));
 const labelIdx = process.argv.indexOf('--label');
 const label = labelIdx > 0 ? process.argv[labelIdx + 1] : 'run';
-const outDir = join(here, '../results', label);
+const onlyIdx = process.argv.indexOf('--only');
+if (onlyIdx > 0 && (!process.argv[onlyIdx + 1] || process.argv[onlyIdx + 1].startsWith('--'))) {
+  throw new Error('--only requires a regex pattern');
+}
+const onlyRe = onlyIdx > 0 ? new RegExp(process.argv[onlyIdx + 1]) : null;
+const want = (...ids) => !onlyRe || ids.some((id) => onlyRe.test(id));
+const outDir = defaultResultsDir(label);
 mkdirSync(outDir, { recursive: true });
 
-const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-
-// Unpacked extension IDs are derived from the absolute path.
-function unpackedId(path) {
-  const hex = createHash('sha256').update(path).digest('hex').slice(0, 32);
-  return [...hex].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
-}
 const EXT_ID = unpackedId(extDir);
 
 // ---------- synthetic audio (60 s so the 30 s jump has room) ----------
@@ -107,19 +103,13 @@ const DEBUG_PORT = 9300 + Math.floor(Math.random() * 500);
 // On a very busy Mac headless Chrome can stop delivering animation frames
 // altogether. Allow the same tests and thresholds to run on the software compositor.
 const softwareRendering = process.argv.includes('--software-rendering');
-const context = await chromium.launchPersistentContext(profile, {
-  executablePath: CHROME,
-  headless: true,
-  ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
-  args: [
-    `--disable-extensions-except=${extDir}`,
-    `--load-extension=${extDir}`,
+const context = await launchSilentContext(profile, {
+  extDir,
+  extraArgs: [
     `--allowlisted-extension-id=${EXT_ID}`,
-    '--mute-audio', '--disable-audio-output', // --mute-audio alone left the offscreen engine audible on the user's DAC (2026-10-10); no output device at all now
     '--autoplay-policy=no-user-gesture-required',
     `--host-resolver-rules=MAP tidal.com 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`,
     '--ignore-certificate-errors', // the throwaway certificate of the local tidal.com stand-in; every other host is NOTFOUND
-    '--no-proxy-server', // a system proxy would resolve tidal.com itself and reach the real site
     '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter',
     `--remote-debugging-port=${DEBUG_PORT}`,
     ...(softwareRendering ? ['--disable-gpu'] : []),
@@ -128,7 +118,6 @@ const context = await chromium.launchPersistentContext(profile, {
   ],
   viewport: { width: 1000, height: 800 }
 });
-assertSilent(profile);
 
 const results = [];
 // Every request made by pages and extension documents during the run (privacy check at the end).
@@ -146,7 +135,7 @@ async function shot(page, name) {
   await page.setViewportSize({ width: Math.min(800, Math.max(320, w)), height: Math.min(600, Math.max(100, h)) });
   await sleep(150);
   await page.screenshot({ path: join(outDir, name) });
-  return `results/${label}/${name}`;
+  return join(outDir, name);
 }
 
 function record(id, title, status, evidence, level = 'installed-browser') {
@@ -157,19 +146,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Evaluate an expression inside one of the extension's documents (offscreen, side panel) over raw CDP.
 const evalOffscreen = (expression) => evalExtensionDoc('offscreen.html', expression);
-async function evalExtensionDoc(path, expression) {
-  const list = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
-  const t = list.find((x) => x.url === `chrome-extension://${EXT_ID}/${path}`);
-  if (!t) return { missing: true };
-  const ws = new WebSocket(t.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  const reply = new Promise((r) => { ws.onmessage = (m) => r(JSON.parse(m.data)); });
-  ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-  const msg = await reply;
-  ws.close();
-  if (msg.result?.exceptionDetails) return { error: msg.result.exceptionDetails.exception?.description || msg.result.exceptionDetails.text };
-  return { value: msg.result?.result?.value };
-}
+const evalExtensionDoc = (path, expression) => evalExtensionDocOnPort(DEBUG_PORT, EXT_ID, path, expression);
 
 async function openPopup(path = 'popup.html') {
   const page = await context.newPage();
@@ -276,8 +253,10 @@ try {
   let [sw] = context.serviceWorkers();
   if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 10000 }).catch(() => null);
   const swOk = sw && sw.url().startsWith(`chrome-extension://${EXT_ID}/`);
-  record('W-LOAD', 'Unpacked build loads; service worker starts', swOk ? 'PASS' : 'FAIL',
-    { extensionId: EXT_ID, serviceWorker: sw?.url() || null });
+  if (want('W-LOAD')) {
+    record('W-LOAD', 'Unpacked build loads; service worker starts', swOk ? 'PASS' : 'FAIL',
+      { extensionId: EXT_ID, serviceWorker: sw?.url() || null });
+  }
 
   // ---- open synthetic pages ----
   const tidal = await context.newPage();
@@ -295,310 +274,354 @@ try {
     opened.page.on('pageerror', (err) => popupErrors.push(String(err)));
     return opened.page;
   };
-  const presetCount = await popup.locator('#preset-select option').count();
-  const shotDefault = await shot(popup, 'popup-default.png');
-  record('W-POPUP-RENDER', 'Popup renders, state loads, presets populate', popupErrors.length === 0 && presetCount >= 8 ? 'PASS' : 'FAIL',
-    { presetCount, pageErrors: popupErrors, screenshot: shotDefault });
+  if (want('W-POPUP-RENDER')) {
+    const presetCount = await popup.locator('#preset-select option').count();
+    const shotDefault = await shot(popup, 'popup-default.png');
+    record('W-POPUP-RENDER', 'Popup renders, state loads, presets populate', popupErrors.length === 0 && presetCount >= 8 ? 'PASS' : 'FAIL',
+      { presetCount, pageErrors: popupErrors, screenshot: shotDefault });
+  }
 
   // ---- W-SURFACES-REMOVED: header icons, tabs, floating button, Physics side panel are gone (R-01, R-06, R-13) ----
-  const stillPresent = await popup.evaluate(() => ['header.header', '#btn-size-toggle', '#btn-micro-toggle', '#btn-always-on-top', '#btn-undock', '#btn-theme-toggle',
-    '#btn-open-router', '#physics-panel', '#toggle-floating-btn', '#tab-btn-playlists', '#tab-btn-lab', '.popup-tab-bar', '.micro-container'].filter((s) => document.querySelector(s)));
-  const unsupported = await sw.evaluate(async (u) => {
-    const [t] = await chrome.tabs.query({ url: u + '*' });
-    const out = {};
-    for (const type of ['FETCH_USER_PLAYLISTS', 'TOGGLE_FLOATING_BUTTON', 'TOGGLE_MINIPLAYER']) {
-      try { out[type] = (await chrome.tabs.sendMessage(t.id, { type, show: true })) ?? null; } catch (e) { out[type] = { unsupported: true }; }
-    }
-    return out;
-  }, TIDAL_URL.split('?')[0]);
-  const floatingInPage = await tidal.evaluate(() => !!document.getElementById('tidal-pip-floating-btn'));
-  record('W-SURFACES-REMOVED', 'Header icons, tabs, floating button and side panel are gone; page script ignores their commands',
-    stillPresent.length === 0 && !floatingInPage && Object.values(unsupported).every((v) => v === null || v?.unsupported) ? 'PASS' : 'FAIL',
-    { stillPresent, floatingInPage, unsupported });
+  if (want('W-SURFACES-REMOVED')) {
+    const stillPresent = await popup.evaluate(() => ['header.header', '#btn-size-toggle', '#btn-micro-toggle', '#btn-always-on-top', '#btn-undock', '#btn-theme-toggle',
+      '#btn-open-router', '#physics-panel', '#toggle-floating-btn', '#tab-btn-playlists', '#tab-btn-lab', '.popup-tab-bar', '.micro-container'].filter((s) => document.querySelector(s)));
+    const unsupported = await sw.evaluate(async (u) => {
+      const [t] = await chrome.tabs.query({ url: u + '*' });
+      const out = {};
+      for (const type of ['FETCH_USER_PLAYLISTS', 'TOGGLE_FLOATING_BUTTON', 'TOGGLE_MINIPLAYER']) {
+        try { out[type] = (await chrome.tabs.sendMessage(t.id, { type, show: true })) ?? null; } catch (e) { out[type] = { unsupported: true }; }
+      }
+      return out;
+    }, TIDAL_URL.split('?')[0]);
+    const floatingInPage = await tidal.evaluate(() => !!document.getElementById('tidal-pip-floating-btn'));
+    record('W-SURFACES-REMOVED', 'Header icons, tabs, floating button and side panel are gone; page script ignores their commands',
+      stillPresent.length === 0 && !floatingInPage && Object.values(unsupported).every((v) => v === null || v?.unsupported) ? 'PASS' : 'FAIL',
+      { stillPresent, floatingInPage, unsupported });
+  }
 
   // ---- W-NO-DEAD-SPACE: rows pack from the top; the popup is only as tall as its content ----
-  const space = await popup.evaluate(() => {
-    const c = document.querySelector('.controls-area');
-    const kids = [...c.children];
-    const first = kids[0].getBoundingClientRect(), last = kids[kids.length - 1].getBoundingClientRect();
-    const slack = c.getBoundingClientRect().height - (last.bottom - first.top);
-    const foot = document.querySelector('.foot').getBoundingClientRect();
-    const bodyH = document.body.getBoundingClientRect().height;
-    const btn = document.getElementById('btn-movie-mode');
-    const title = document.querySelector('.power-title');
-    const sw = document.querySelector('.power-switch');
-    const bar = document.querySelector('.status-bar');
-    const states = [['off', 'MOVIE'], ['on', 'MOVIE · AUTO'], ['manual-off', 'MOVIE · OFF'], ['on', 'MOVIE · ON']];
-    const movie = states.map(([cls, text]) => {
-      btn.className = 'movie-badge ' + cls;
-      btn.textContent = text;
-      const br = btn.getBoundingClientRect();
-      const tr = title.getBoundingClientRect();
-      const sr = sw.getBoundingClientRect();
-      return {
-        text, cls,
-        bodyH: +document.body.getBoundingClientRect().height.toFixed(1),
-        sameLine: Math.abs(br.top - tr.top) < 14 && Math.abs(sr.top - tr.top) < 14,
-        noShrink: btn.scrollWidth <= btn.clientWidth + 1 && title.scrollWidth <= title.clientWidth + 1,
-        inside: br.right <= bar.getBoundingClientRect().right + 1
-      };
+  if (want('W-NO-DEAD-SPACE')) {
+    const space = await popup.evaluate(() => {
+      const c = document.querySelector('.controls-area');
+      const kids = [...c.children];
+      const first = kids[0].getBoundingClientRect(), last = kids[kids.length - 1].getBoundingClientRect();
+      const slack = c.getBoundingClientRect().height - (last.bottom - first.top);
+      const foot = document.querySelector('.foot').getBoundingClientRect();
+      const bodyH = document.body.getBoundingClientRect().height;
+      const btn = document.getElementById('btn-movie-mode');
+      const title = document.querySelector('.power-title');
+      const sw = document.querySelector('.power-switch');
+      const bar = document.querySelector('.status-bar');
+      const states = [['off', 'MOVIE'], ['on', 'MOVIE · AUTO'], ['manual-off', 'MOVIE · OFF'], ['on', 'MOVIE · ON']];
+      const movie = states.map(([cls, text]) => {
+        btn.className = 'movie-badge ' + cls;
+        btn.textContent = text;
+        const br = btn.getBoundingClientRect();
+        const tr = title.getBoundingClientRect();
+        const sr = sw.getBoundingClientRect();
+        return {
+          text, cls,
+          bodyH: +document.body.getBoundingClientRect().height.toFixed(1),
+          sameLine: Math.abs(br.top - tr.top) < 14 && Math.abs(sr.top - tr.top) < 14,
+          noShrink: btn.scrollWidth <= btn.clientWidth + 1 && title.scrollWidth <= title.clientWidth + 1,
+          inside: br.right <= bar.getBoundingClientRect().right + 1
+        };
+      });
+      btn.className = 'movie-badge off';
+      btn.textContent = 'MOVIE';
+      return { slack: +slack.toFixed(1), belowRows: +(foot.top - last.bottom).toFixed(1), bodyH: +bodyH.toFixed(1), bodyW: document.body.getBoundingClientRect().width, movie };
     });
-    btn.className = 'movie-badge off';
-    btn.textContent = 'MOVIE';
-    return { slack: +slack.toFixed(1), belowRows: +(foot.top - last.bottom).toFixed(1), bodyH: +bodyH.toFixed(1), bodyW: document.body.getBoundingClientRect().width, movie };
-  });
-  const movieFits = space.movie && space.movie.every((m) => m.bodyH < 600 && m.sameLine && m.noShrink && m.inside);
-  // Four Movie labels and a long badge title at every width. The badge may ellipsize; the bar, title and button may not clip.
-  const popupWidths = [300, 360, 400, 440, 480];
-  const savedViewport = popup.viewportSize() || { width: 1280, height: 720 };
-  const popupMovieMatrix = {};
-  for (const width of popupWidths) {
-    await popup.setViewportSize({ width, height: Math.max(savedViewport.height || 720, 720) });
-    await popup.evaluate((w) => { document.body.style.width = w + 'px'; }, width);
-    await sleep(80);
-    popupMovieMatrix[width] = await movieStatusMatrix(popup);
+    const movieFits = space.movie && space.movie.every((m) => m.bodyH < 600 && m.sameLine && m.noShrink && m.inside);
+    // Four Movie labels and a long badge title at every width. The badge may ellipsize; the bar, title and button may not clip.
+    const popupWidths = [300, 360, 400, 440, 480];
+    const savedViewport = popup.viewportSize() || { width: 1280, height: 720 };
+    const popupMovieMatrix = {};
+    for (const width of popupWidths) {
+      await popup.setViewportSize({ width, height: Math.max(savedViewport.height || 720, 720) });
+      await popup.evaluate((w) => { document.body.style.width = w + 'px'; }, width);
+      await sleep(80);
+      popupMovieMatrix[width] = await movieStatusMatrix(popup);
+    }
+    await popup.evaluate(() => { document.body.style.width = ''; });
+    await popup.setViewportSize(savedViewport);
+    const popupMatrixOk = popupWidths.every((w) => movieMatrixOk(popupMovieMatrix[w], { bodyMax: w === 440 ? 600 : null, page: w === 440 }));
+    record('W-NO-DEAD-SPACE', 'No empty band above or below the EQ sliders; popup height follows content; all four Movie labels stay on one line at 300–480 px, with a long badge title, and the popup stays under 600 px at 440',
+      space.slack < 4 && space.belowRows < 20 && space.bodyH < 600 && space.bodyW === 440 && movieFits && popupMatrixOk ? 'PASS' : 'FAIL',
+      { ...space, popupMovieMatrix });
   }
-  await popup.evaluate(() => { document.body.style.width = ''; });
-  await popup.setViewportSize(savedViewport);
-  const popupMatrixOk = popupWidths.every((w) => movieMatrixOk(popupMovieMatrix[w], { bodyMax: w === 440 ? 600 : null, page: w === 440 }));
-  record('W-NO-DEAD-SPACE', 'No empty band above or below the EQ sliders; popup height follows content; all four Movie labels stay on one line at 300–480 px, with a long badge title, and the popup stays under 600 px at 440',
-    space.slack < 4 && space.belowRows < 20 && space.bodyH < 600 && space.bodyW === 440 && movieFits && popupMatrixOk ? 'PASS' : 'FAIL',
-    { ...space, popupMovieMatrix });
 
   // ---- W-TRACK-INFO: metadata scraped from the footer only ----
-  await sleep(1500);
-  const shownTitle = await popup.locator('#player-title').textContent();
-  const shownArtist = await popup.locator('#player-artist').textContent();
-  record('W-TRACK-INFO', 'Popup shows track metadata from the Tidal footer',
-    shownTitle === 'Synthetic Tone' && shownArtist === 'Test Generator' ? 'PASS' : 'FAIL', { shownTitle, shownArtist });
+  if (want('W-TRACK-INFO')) {
+    await sleep(1500);
+    const shownTitle = await popup.locator('#player-title').textContent();
+    const shownArtist = await popup.locator('#player-artist').textContent();
+    record('W-TRACK-INFO', 'Popup shows track metadata from the Tidal footer',
+      shownTitle === 'Synthetic Tone' && shownArtist === 'Test Generator' ? 'PASS' : 'FAIL', { shownTitle, shownArtist });
+  }
 
   // ---- W-ART-HIRES: the 80 px thumbnail URL is upgraded to 1280; when that size is missing it steps down to 640 ----
-  await sleep(1200);
-  const art = await popup.evaluate(() => ({
-    cover: document.getElementById('art-cover').getAttribute('src'), slice: document.getElementById('art-slice').getAttribute('src'),
-    coverShown: !document.getElementById('art-cover').hidden, naturalW: document.getElementById('art-cover').naturalWidth
-  }));
-  const artRequests = allRequests.filter((u) => /\/img\/cover\//.test(u)).map((u) => u.replace(/^.*\/img\/cover\//, ''));
-  record('W-ART-HIRES', 'Cover art is requested at full size (1280), then falls back to 640 when the big size is missing',
-    art.coverShown && /\/640x640\.svg$/.test(art.cover) && art.slice === art.cover && artRequests.includes('1280x1280.svg') && artRequests.includes('640x640.svg') ? 'PASS' : 'FAIL',
-    { ...art, artRequests: [...new Set(artRequests)] });
+  if (want('W-ART-HIRES')) {
+    await sleep(1200);
+    const art = await popup.evaluate(() => ({
+      cover: document.getElementById('art-cover').getAttribute('src'), slice: document.getElementById('art-slice').getAttribute('src'),
+      coverShown: !document.getElementById('art-cover').hidden, naturalW: document.getElementById('art-cover').naturalWidth
+    }));
+    const artRequests = allRequests.filter((u) => /\/img\/cover\//.test(u)).map((u) => u.replace(/^.*\/img\/cover\//, ''));
+    record('W-ART-HIRES', 'Cover art is requested at full size (1280), then falls back to 640 when the big size is missing',
+      art.coverShown && /\/640x640\.svg$/.test(art.cover) && art.slice === art.cover && artRequests.includes('1280x1280.svg') && artRequests.includes('640x640.svg') ? 'PASS' : 'FAIL',
+      { ...art, artRequests: [...new Set(artRequests)] });
+  }
 
   // ---- W-TRANSPORT-SCOPE: Play/Prev/Next hit the footer, never the decoy card ----
-  await popup.click('#player-btn-play'); await sleep(500);
-  await popup.click('#player-btn-next'); await sleep(400);
-  await popup.click('#player-btn-prev'); await sleep(400);
-  const clicks = await tidal.evaluate(() => window.clicks);
-  const playing = await tidal.evaluate(() => !window.audioEl.paused);
-  record('W-TRANSPORT-SCOPE', 'Transport commands target footer controls only (decoy untouched)',
-    clicks.decoy === 0 && clicks.footerPlay === 1 && clicks.next === 1 && clicks.prev === 1 && clicks.fav === 0 && playing ? 'PASS' : 'FAIL',
-    { clicks, playing });
+  if (want('W-TRANSPORT-SCOPE')) {
+    await popup.click('#player-btn-play'); await sleep(500);
+    await popup.click('#player-btn-next'); await sleep(400);
+    await popup.click('#player-btn-prev'); await sleep(400);
+    const clicks = await tidal.evaluate(() => window.clicks);
+    const playing = await tidal.evaluate(() => !window.audioEl.paused);
+    record('W-TRANSPORT-SCOPE', 'Transport commands target footer controls only (decoy untouched)',
+      clicks.decoy === 0 && clicks.footerPlay === 1 && clicks.next === 1 && clicks.prev === 1 && clicks.fav === 0 && playing ? 'PASS' : 'FAIL',
+      { clicks, playing });
+  }
 
   // ---- W-HEART: the heart clicks Tidal's own footer heart and reflects its state ----
-  await popup.click('#player-btn-fav'); await sleep(1400);
-  const heartClicks = await tidal.evaluate(() => window.clicks.fav);
-  const heartOn = await popup.evaluate(() => document.getElementById('player-btn-fav').classList.contains('on'));
-  await popup.click('#player-btn-fav'); await sleep(1400);
-  const heartOff = await popup.evaluate(() => !document.getElementById('player-btn-fav').classList.contains('on'));
-  const heartClicks2 = await tidal.evaluate(() => window.clicks.fav);
-  record('W-HEART', 'Heart toggles the footer favourite button and shows its state (on, then off)',
-    heartClicks === 1 && heartOn && heartClicks2 === 2 && heartOff ? 'PASS' : 'FAIL', { heartClicks, heartOn, heartClicks2, heartOff });
+  if (want('W-HEART')) {
+    await popup.click('#player-btn-fav'); await sleep(1400);
+    const heartClicks = await tidal.evaluate(() => window.clicks.fav);
+    const heartOn = await popup.evaluate(() => document.getElementById('player-btn-fav').classList.contains('on'));
+    await popup.click('#player-btn-fav'); await sleep(1400);
+    const heartOff = await popup.evaluate(() => !document.getElementById('player-btn-fav').classList.contains('on'));
+    const heartClicks2 = await tidal.evaluate(() => window.clicks.fav);
+    record('W-HEART', 'Heart toggles the footer favourite button and shows its state (on, then off)',
+      heartClicks === 1 && heartOn && heartClicks2 === 2 && heartOff ? 'PASS' : 'FAIL', { heartClicks, heartOn, heartClicks2, heartOff });
+  }
 
   // ---- W-JUMP: +30 s and −15 s jumps through the page's seek bar (the media element is out of reach, as on Tidal) ----
-  await tidal.evaluate(() => { window.audioEl.currentTime = 2; });
-  await sleep(2200); // let the popup's 1 s poll observe the new position (from the footer's time labels)
-  const t0 = await tidal.evaluate(() => window.audioEl.currentTime);
-  await popup.click('#player-btn-fwd30'); await sleep(400);
-  const t1 = await tidal.evaluate(() => window.audioEl.currentTime);
-  await sleep(1800);
-  await popup.click('#player-btn-back15'); await sleep(400);
-  const t2 = await tidal.evaluate(() => window.audioEl.currentTime);
-  const seeks = await tidal.evaluate(() => window.clicks.seek);
-  const fwd = t1 - t0, back = t2 - t1;
-  record('W-JUMP', 'Forward 30 s / back 15 s work through the footer seek bar when no media element is reachable',
-    fwd > 28 && fwd < 33 && back > -18.5 && back < -12 && seeks === 2 ? 'PASS' : 'FAIL',
-    { t0: +t0.toFixed(2), t1: +t1.toFixed(2), t2: +t2.toFixed(2), fwd: +fwd.toFixed(2), back: +back.toFixed(2), seekBarEvents: seeks, note: 'time labels have 1 s resolution' });
+  if (want('W-JUMP')) {
+    if (!want('W-TRANSPORT-SCOPE')) { await popup.click('#player-btn-play'); await sleep(500); }
+    await tidal.evaluate(() => { window.audioEl.currentTime = 2; });
+    await sleep(2200); // let the popup's 1 s poll observe the new position (from the footer's time labels)
+    const t0 = await tidal.evaluate(() => window.audioEl.currentTime);
+    await popup.click('#player-btn-fwd30'); await sleep(400);
+    const t1 = await tidal.evaluate(() => window.audioEl.currentTime);
+    await sleep(1800);
+    await popup.click('#player-btn-back15'); await sleep(400);
+    const t2 = await tidal.evaluate(() => window.audioEl.currentTime);
+    const seeks = await tidal.evaluate(() => window.clicks.seek);
+    const fwd = t1 - t0, back = t2 - t1;
+    record('W-JUMP', 'Forward 30 s / back 15 s work through the footer seek bar when no media element is reachable',
+      fwd > 28 && fwd < 33 && back > -18.5 && back < -12 && seeks === 2 ? 'PASS' : 'FAIL',
+      { t0: +t0.toFixed(2), t1: +t1.toFixed(2), t2: +t2.toFixed(2), fwd: +fwd.toFixed(2), back: +back.toFixed(2), seekBarEvents: seeks, note: 'time labels have 1 s resolution' });
+  }
 
   // ---- W-THEME-DOTS: a theme dot applies the theme and it is remembered ----
-  await popup.click('.dot[data-theme="theme-amber"]');
-  await sleep(200);
-  const themeClass = await popup.evaluate(() => document.body.className);
-  const themeStored = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('visualTheme', (d) => r(d.visualTheme))));
-  record('W-THEME-DOTS', 'Theme dots switch the theme and remember it',
-    themeClass.includes('theme-amber') && themeStored === 'theme-amber' ? 'PASS' : 'FAIL', { themeClass, themeStored });
-  await popup.click('.dot[data-theme="theme-cyan"]');
+  if (want('W-THEME-DOTS')) {
+    await popup.click('.dot[data-theme="theme-amber"]');
+    await sleep(200);
+    const themeClass = await popup.evaluate(() => document.body.className);
+    const themeStored = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('visualTheme', (d) => r(d.visualTheme))));
+    record('W-THEME-DOTS', 'Theme dots switch the theme and remember it',
+      themeClass.includes('theme-amber') && themeStored === 'theme-amber' ? 'PASS' : 'FAIL', { themeClass, themeStored });
+    await popup.click('.dot[data-theme="theme-cyan"]');
+  }
 
   // ---- W-PRESET-RESET-SAFE: "Reset" on a custom preset must not delete custom presets ----
-  dialogs.length = 0;
-  await popup.click('#btn-save-preset'); // prompt auto-answered "Harness Preset"
-  await sleep(500);
-  const savedNames = await popup.evaluate(() => Object.keys(presets));
-  await popup.selectOption('#preset-select', 'Harness Preset');
-  await popup.click('.eq-nudge-btn[data-target="slider-bass"][data-action="up"]');
-  await sleep(200);
-  await popup.click('#btn-reset-defaults');
-  await sleep(600);
-  const storedAfterReset = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('presets', (d) => r(Object.keys(d.presets || {})))));
-  record('W-PRESET-RESET-SAFE', 'Reset while a custom preset is selected keeps all custom presets',
-    savedNames.includes('Harness Preset') && storedAfterReset.includes('Harness Preset') ? 'PASS' : 'FAIL',
-    { savedNames, storedAfterReset, dialogs: [...dialogs] });
+  if (want('W-PRESET-RESET-SAFE')) {
+    dialogs.length = 0;
+    await popup.click('#btn-save-preset'); // prompt auto-answered "Harness Preset"
+    await sleep(500);
+    const savedNames = await popup.evaluate(() => Object.keys(presets));
+    await popup.selectOption('#preset-select', 'Harness Preset');
+    await popup.click('.eq-nudge-btn[data-target="slider-bass"][data-action="up"]');
+    await sleep(200);
+    await popup.click('#btn-reset-defaults');
+    await sleep(600);
+    const storedAfterReset = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('presets', (d) => r(Object.keys(d.presets || {})))));
+    record('W-PRESET-RESET-SAFE', 'Reset while a custom preset is selected keeps all custom presets',
+      savedNames.includes('Harness Preset') && storedAfterReset.includes('Harness Preset') ? 'PASS' : 'FAIL',
+      { savedNames, storedAfterReset, dialogs: [...dialogs] });
+  } else if (want('W-NO-LAYOUT-SHIFT', 'W-EQ-RANGE-UI', 'W-KEYBOARD', 'W-BAND-SWITCH-SYNC')) {
+    dialogs.length = 0;
+    await popup.click('#btn-save-preset');
+    await sleep(500);
+  }
 
   // ---- W-NO-LAYOUT-SHIFT: Saved -> Modified (badge changes, Update appears) must not move the controls ----
-  await popup.selectOption('#preset-select', 'Harness Preset');
-  await sleep(250);
-  const nudgeSel = '.eq-nudge-btn[data-target="slider-high"][data-action="up"]';
-  const rectOf = (sel) => popup.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return { x: +r.x.toFixed(1), y: +r.y.toFixed(1) }; }, sel);
-  const nudgeBefore = await rectOf(nudgeSel);
-  const sliderBefore = await rectOf('#slider-bass');
-  for (let i = 0; i < 3; i++) { await popup.click(nudgeSel); await sleep(90); }
-  const nudgeAfter = await rectOf(nudgeSel);
-  const sliderAfter = await rectOf('#slider-bass');
-  const badgeText = await popup.locator('#preset-status-badge').textContent();
-  const updateShown = await popup.locator('#btn-update-preset').isVisible();
-  record('W-NO-LAYOUT-SHIFT', 'Nudging a value (Saved → Modified, Update button appears) does not move the sliders or buttons',
-    nudgeBefore.y === nudgeAfter.y && nudgeBefore.x === nudgeAfter.x && sliderBefore.y === sliderAfter.y && /Modified/.test(badgeText) && updateShown ? 'PASS' : 'FAIL',
-    { nudgeBefore, nudgeAfter, sliderBefore, sliderAfter, badgeText, updateShown });
+  if (want('W-NO-LAYOUT-SHIFT')) {
+    await popup.selectOption('#preset-select', 'Harness Preset');
+    await sleep(250);
+    const nudgeSel = '.eq-nudge-btn[data-target="slider-high"][data-action="up"]';
+    const rectOf = (sel) => popup.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return { x: +r.x.toFixed(1), y: +r.y.toFixed(1) }; }, sel);
+    const nudgeBefore = await rectOf(nudgeSel);
+    const sliderBefore = await rectOf('#slider-bass');
+    for (let i = 0; i < 3; i++) { await popup.click(nudgeSel); await sleep(90); }
+    const nudgeAfter = await rectOf(nudgeSel);
+    const sliderAfter = await rectOf('#slider-bass');
+    const badgeText = await popup.locator('#preset-status-badge').textContent();
+    const updateShown = await popup.locator('#btn-update-preset').isVisible();
+    record('W-NO-LAYOUT-SHIFT', 'Nudging a value (Saved → Modified, Update button appears) does not move the sliders or buttons',
+      nudgeBefore.y === nudgeAfter.y && nudgeBefore.x === nudgeAfter.x && sliderBefore.y === sliderAfter.y && /Modified/.test(badgeText) && updateShown ? 'PASS' : 'FAIL',
+      { nudgeBefore, nudgeAfter, sliderBefore, sliderAfter, badgeText, updateShown });
+  }
 
   // ---- W-EQ-RANGE-UI (1.5.9, E-03): Bass 0..56 and Mid/High −24..24 on the popup, the side panel and the fallback window
   // (one popup.html). The ends survive nudges, Update, neutral/restore and a reopen; a stored 14 / 6 / 0 preset keeps its
   // numbers. Runs on its own pages and puts the stored presets back exactly as they were. ----
-  const getStore = (pg, keys) => pg.evaluate((k) => new Promise((r) => chrome.storage.local.get(k, r)), keys);
-  const rangeSnap = await getStore(popup, ['presets', 'currentPreset', 'currentParams']);
-  const rp = adopt(await openPopup());
-  const rangeOf = (pg) => pg.evaluate(() => Object.fromEntries(['bass', 'mid', 'high'].map((b) => { const el = document.getElementById(`slider-${b}`); return [b, [Number(el.min), Number(el.max), Number(el.step)]]; })));
-  const shownOf = (pg) => pg.evaluate(() => Object.fromEntries(['bass', 'mid', 'high'].map((b) => [b, [Number(document.getElementById(`slider-${b}`).value), document.getElementById(`val-${b}`).textContent]])));
-  const setSlider = (pg, b, v) => pg.evaluate(([b, v]) => { const el = document.getElementById(`slider-${b}`); el.value = v; el.dispatchEvent(new Event('input')); }, [b, v]);
-  const nudge = async (pg, b, dir) => { await pg.click(`.eq-nudge-btn[data-target="slider-${b}"][data-action="${dir}"]`); await sleep(120); };
-  await rp.selectOption('#preset-select', 'Harness Preset');
-  await sleep(250);
-  const rangePopup = await rangeOf(rp);
-  await setSlider(rp, 'bass', 55.5); await nudge(rp, 'bass', 'up'); await nudge(rp, 'bass', 'up');
-  await setSlider(rp, 'mid', -23.5); await nudge(rp, 'mid', 'down'); await nudge(rp, 'mid', 'down');
-  await setSlider(rp, 'high', 24); await nudge(rp, 'high', 'up');
-  await sleep(200);
-  const endsShown = await shownOf(rp);
-  await rp.click('#btn-update-preset');
-  await sleep(600);
-  const storedEnds = (await getStore(rp, ['presets'])).presets?.['Harness Preset'] || null;
-  await rp.dblclick('#val-bass'); await sleep(200);
-  const neutralBass = Number(await rp.evaluate(() => document.getElementById('slider-bass').value));
-  await rp.dblclick('#val-bass'); await sleep(200);
-  const restoredBass = Number(await rp.evaluate(() => document.getElementById('slider-bass').value));
-  const oldPreset = { bass: 14, hpf: 20, mid: 6, high: 0, gain: 1, semitones: 0, autoBalance: true, bypass: false };
-  await rp.evaluate((op) => new Promise((r) => chrome.storage.local.get('presets', (d) => chrome.storage.local.set({ presets: { ...(d.presets || {}), 'Old 14-6-0': op } }, r))), oldPreset);
-  const other = {};
-  for (const [label, path] of [['popup', 'popup.html'], ['panel', 'popup.html?panel=1'], ['window', 'popup.html?undocked=true']]) {
-    const pg = adopt(await openPopup(path));
-    await pg.selectOption('#preset-select', 'Harness Preset'); await sleep(250);
-    const ends = await shownOf(pg);
-    await pg.selectOption('#preset-select', 'Old 14-6-0'); await sleep(250);
-    other[label] = { range: await rangeOf(pg), ends, old: await shownOf(pg) };
-    await pg.close();
+  if (want('W-EQ-RANGE-UI')) {
+    const getStore = (pg, keys) => pg.evaluate((k) => new Promise((r) => chrome.storage.local.get(k, r)), keys);
+    const rangeSnap = await getStore(popup, ['presets', 'currentPreset', 'currentParams']);
+    const rp = adopt(await openPopup());
+    const rangeOf = (pg) => pg.evaluate(() => Object.fromEntries(['bass', 'mid', 'high'].map((b) => { const el = document.getElementById(`slider-${b}`); return [b, [Number(el.min), Number(el.max), Number(el.step)]]; })));
+    const shownOf = (pg) => pg.evaluate(() => Object.fromEntries(['bass', 'mid', 'high'].map((b) => [b, [Number(document.getElementById(`slider-${b}`).value), document.getElementById(`val-${b}`).textContent]])));
+    const setSlider = (pg, b, v) => pg.evaluate(([b, v]) => { const el = document.getElementById(`slider-${b}`); el.value = v; el.dispatchEvent(new Event('input')); }, [b, v]);
+    const nudge = async (pg, b, dir) => { await pg.click(`.eq-nudge-btn[data-target="slider-${b}"][data-action="${dir}"]`); await sleep(120); };
+    await rp.selectOption('#preset-select', 'Harness Preset');
+    await sleep(250);
+    const rangePopup = await rangeOf(rp);
+    await setSlider(rp, 'bass', 55.5); await nudge(rp, 'bass', 'up'); await nudge(rp, 'bass', 'up');
+    await setSlider(rp, 'mid', -23.5); await nudge(rp, 'mid', 'down'); await nudge(rp, 'mid', 'down');
+    await setSlider(rp, 'high', 24); await nudge(rp, 'high', 'up');
+    await sleep(200);
+    const endsShown = await shownOf(rp);
+    await rp.click('#btn-update-preset');
+    await sleep(600);
+    const storedEnds = (await getStore(rp, ['presets'])).presets?.['Harness Preset'] || null;
+    await rp.dblclick('#val-bass'); await sleep(200);
+    const neutralBass = Number(await rp.evaluate(() => document.getElementById('slider-bass').value));
+    await rp.dblclick('#val-bass'); await sleep(200);
+    const restoredBass = Number(await rp.evaluate(() => document.getElementById('slider-bass').value));
+    const oldPreset = { bass: 14, hpf: 20, mid: 6, high: 0, gain: 1, semitones: 0, autoBalance: true, bypass: false };
+    await rp.evaluate((op) => new Promise((r) => chrome.storage.local.get('presets', (d) => chrome.storage.local.set({ presets: { ...(d.presets || {}), 'Old 14-6-0': op } }, r))), oldPreset);
+    const other = {};
+    for (const [label, path] of [['popup', 'popup.html'], ['panel', 'popup.html?panel=1'], ['window', 'popup.html?undocked=true']]) {
+      const pg = adopt(await openPopup(path));
+      await pg.selectOption('#preset-select', 'Harness Preset'); await sleep(250);
+      const ends = await shownOf(pg);
+      await pg.selectOption('#preset-select', 'Old 14-6-0'); await sleep(250);
+      other[label] = { range: await rangeOf(pg), ends, old: await shownOf(pg) };
+      await pg.close();
+    }
+    const storedOld = (await getStore(rp, ['presets'])).presets?.['Old 14-6-0'] || null;
+    await rp.close();
+    await popup.evaluate((snap) => new Promise((r) => chrome.storage.local.set(snap, r)), rangeSnap);
+    await sleep(300);
+    const wantRange = { bass: [0, 56, 0.5], mid: [-24, 24, 0.5], high: [-24, 24, 0.5] };
+    const endsOk = (e) => e.bass[0] === 56 && e.mid[0] === -24 && e.high[0] === 24 && e.bass[1] === '+56.0 dB' && /24\.0 dB$/.test(e.mid[1]) && e.high[1] === '+24.0 dB';
+    record('W-EQ-RANGE-UI', 'Doubled-again ranges (1.5.9) on the popup, side panel and fallback window: Bass 0..56, Mid/High −24..24 in 0.5 dB steps; nudges stop at the ends; Update stores 56 / −24 / +24; neutral/restore returns to 56; every surface shows the stored ends after reopening; a stored 14 / 6 / 0 preset shows and stays 14 / 6 / 0',
+      JSON.stringify(rangePopup) === JSON.stringify(wantRange) && endsOk(endsShown) && storedEnds?.bass === 56 && storedEnds.mid === -24 && storedEnds.high === 24
+        && neutralBass === 0 && restoredBass === 56
+        && Object.values(other).every((o) => JSON.stringify(o.range) === JSON.stringify(wantRange) && endsOk(o.ends) && o.old.bass[0] === 14 && o.old.mid[0] === 6 && o.old.high[0] === 0)
+        && !!storedOld && Object.keys(storedOld).length === Object.keys(oldPreset).length && Object.entries(oldPreset).every(([k, v]) => storedOld[k] === v) ? 'PASS' : 'FAIL',
+      { rangePopup, endsShown, storedEnds, neutralBass, restoredBass, other, storedOld });
   }
-  const storedOld = (await getStore(rp, ['presets'])).presets?.['Old 14-6-0'] || null;
-  await rp.close();
-  await popup.evaluate((snap) => new Promise((r) => chrome.storage.local.set(snap, r)), rangeSnap);
-  await sleep(300);
-  const wantRange = { bass: [0, 56, 0.5], mid: [-24, 24, 0.5], high: [-24, 24, 0.5] };
-  const endsOk = (e) => e.bass[0] === 56 && e.mid[0] === -24 && e.high[0] === 24 && e.bass[1] === '+56.0 dB' && /24\.0 dB$/.test(e.mid[1]) && e.high[1] === '+24.0 dB';
-  record('W-EQ-RANGE-UI', 'Doubled-again ranges (1.5.9) on the popup, side panel and fallback window: Bass 0..56, Mid/High −24..24 in 0.5 dB steps; nudges stop at the ends; Update stores 56 / −24 / +24; neutral/restore returns to 56; every surface shows the stored ends after reopening; a stored 14 / 6 / 0 preset shows and stays 14 / 6 / 0',
-    JSON.stringify(rangePopup) === JSON.stringify(wantRange) && endsOk(endsShown) && storedEnds?.bass === 56 && storedEnds.mid === -24 && storedEnds.high === 24
-      && neutralBass === 0 && restoredBass === 56
-      && Object.values(other).every((o) => JSON.stringify(o.range) === JSON.stringify(wantRange) && endsOk(o.ends) && o.old.bass[0] === 14 && o.old.mid[0] === 6 && o.old.high[0] === 0)
-      && !!storedOld && Object.keys(storedOld).length === Object.keys(oldPreset).length && Object.entries(oldPreset).every(([k, v]) => storedOld[k] === v) ? 'PASS' : 'FAIL',
-    { rangePopup, endsShown, storedEnds, neutralBass, restoredBass, other, storedOld });
 
   // ---- W-KEYBOARD: Tab reaches every control with a visible focus ring; arrows and Space operate sliders and buttons ----
-  await showSurface(popup); // the range pages wrote since the popup painted
-  await popup.selectOption('#preset-select', 'Harness Preset');
-  await sleep(250);
-  const activeId = () => popup.evaluate(() => document.activeElement && (document.activeElement.id || document.activeElement.className));
-  const tabUntil = async (pred, max = 80) => {
-    for (let i = 0; i < max; i++) { if (await popup.evaluate(pred)) return i; await popup.keyboard.press('Tab'); await sleep(25); }
-    return -1;
-  };
-  await popup.evaluate(() => document.getElementById('player-btn-fav').focus());
-  // The slider's focus ring is drawn on the thumb (a pseudo-element computed style cannot be read), so compare pixels:
-  // the same clip around the slider before and after keyboard focus reaches it.
-  const sliderBox = await popup.locator('#slider-bass').boundingBox();
-  const clip = { x: sliderBox.x - 8, y: sliderBox.y - 8, width: sliderBox.width + 16, height: sliderBox.height + 16 };
-  const sliderClipBefore = (await popup.screenshot({ clip })).toString('base64');
-  const tabsToSlider = await tabUntil(() => document.activeElement && document.activeElement.id === 'slider-bass');
-  const sliderClipFocused = (await popup.screenshot({ clip, path: join(outDir, 'keyboard-focus-slider.png') })).toString('base64');
-  const ringPixels = await popup.evaluate(async ([a, b]) => {
-    const load = (s) => new Promise((r) => { const i = new Image(); i.onload = () => r(i); i.src = 'data:image/png;base64,' + s; });
-    const [ia, ib] = await Promise.all([load(a), load(b)]);
-    const c = document.createElement('canvas'); c.width = ia.width; c.height = ia.height; const ctx = c.getContext('2d');
-    ctx.drawImage(ia, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
-    ctx.clearRect(0, 0, c.width, c.height); ctx.drawImage(ib, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
-    let n = 0; for (let i = 0; i < da.length; i += 4) if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 60) n++;
-    return n;
-  }, [sliderClipBefore, sliderClipFocused]);
-  const sliderFocus = await popup.evaluate((n) => {
-    const el = document.getElementById('slider-bass');
-    return { focusVisible: el.matches(':focus-visible'), thumbRing: n > 40, ringPixels: n, value: el.value };
-  }, ringPixels);
-  await popup.keyboard.press('ArrowRight');
-  await sleep(300);
-  const afterArrow = await popup.evaluate(() => document.getElementById('slider-bass').value);
-  const storedAfterArrow = (await storedParams(popup))?.bass;
-  const tabsToPlus = await tabUntil(() => document.activeElement && document.activeElement.matches('.eq-nudge-btn[data-target="slider-bass"][data-action="up"]'));
-  const plusFocus = await popup.evaluate(() => ({ focusVisible: document.activeElement.matches(':focus-visible'), outline: getComputedStyle(document.activeElement).outlineStyle }));
-  await popup.keyboard.press('Space');
-  await sleep(300);
-  const afterSpace = await popup.evaluate(() => document.getElementById('slider-bass').value);
-  const tabsToBand = await tabUntil(() => document.activeElement && document.activeElement.matches('.band-tag[data-band="high"]'));
-  await popup.keyboard.press('Enter');
-  await sleep(300);
-  const bandByKey = await popup.evaluate(() => {
-    const b = document.querySelector('.band-tag[data-band="high"]');
-    return { off: b.classList.contains('off'), pressed: b.getAttribute('aria-pressed') };
-  });
-  await popup.keyboard.press('Enter'); // back on
-  await sleep(200);
-  const tabsToSwitch = await tabUntil(() => document.activeElement && document.activeElement.id === 'toggle-stay-open');
-  const switchRing = await popup.evaluate(() => getComputedStyle(document.getElementById('toggle-stay-open').nextElementSibling).boxShadow !== 'none');
-  const names = await popup.evaluate(() => [...document.querySelectorAll('input[type="range"], button')].filter((el) => !(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent.trim())).map((el) => el.id || el.className));
-  record('W-KEYBOARD', 'Keyboard: Tab reaches the sliders, buttons and switches with a visible ring; arrows move a slider (saved), Space/Enter press buttons; every control has a name',
-    tabsToSlider >= 0 && sliderFocus.focusVisible && sliderFocus.thumbRing && parseFloat(afterArrow) === parseFloat(sliderFocus.value) + 0.5 && storedAfterArrow === parseFloat(afterArrow)
-      && tabsToPlus >= 0 && plusFocus.focusVisible && plusFocus.outline === 'solid' && parseFloat(afterSpace) === parseFloat(afterArrow) + 0.5
-      && tabsToBand >= 0 && bandByKey.off && bandByKey.pressed === 'false' && tabsToSwitch >= 0 && switchRing && names.length === 0 ? 'PASS' : 'FAIL',
-    { tabsToSlider, sliderFocus, afterArrow, storedAfterArrow, tabsToPlus, plusFocus, afterSpace, tabsToBand, bandByKey, tabsToSwitch, switchRing, unnamed: names });
-  await popup.evaluate(() => document.activeElement && document.activeElement.blur());
+  if (want('W-KEYBOARD')) {
+    await showSurface(popup); // the range pages wrote since the popup painted
+    await popup.selectOption('#preset-select', 'Harness Preset');
+    await sleep(250);
+    const tabUntil = async (pred, max = 80) => {
+      for (let i = 0; i < max; i++) { if (await popup.evaluate(pred)) return i; await popup.keyboard.press('Tab'); await sleep(25); }
+      return -1;
+    };
+    await popup.evaluate(() => document.getElementById('player-btn-fav').focus());
+    // The slider's focus ring is drawn on the thumb (a pseudo-element computed style cannot be read), so compare pixels:
+    // the same clip around the slider before and after keyboard focus reaches it.
+    const sliderBox = await popup.locator('#slider-bass').boundingBox();
+    const clip = { x: sliderBox.x - 8, y: sliderBox.y - 8, width: sliderBox.width + 16, height: sliderBox.height + 16 };
+    const sliderClipBefore = (await popup.screenshot({ clip })).toString('base64');
+    const tabsToSlider = await tabUntil(() => document.activeElement && document.activeElement.id === 'slider-bass');
+    const sliderClipFocused = (await popup.screenshot({ clip, path: join(outDir, 'keyboard-focus-slider.png') })).toString('base64');
+    const ringPixels = await popup.evaluate(async ([a, b]) => {
+      const load = (s) => new Promise((r) => { const i = new Image(); i.onload = () => r(i); i.src = 'data:image/png;base64,' + s; });
+      const [ia, ib] = await Promise.all([load(a), load(b)]);
+      const c = document.createElement('canvas'); c.width = ia.width; c.height = ia.height; const ctx = c.getContext('2d');
+      ctx.drawImage(ia, 0, 0); const da = ctx.getImageData(0, 0, c.width, c.height).data;
+      ctx.clearRect(0, 0, c.width, c.height); ctx.drawImage(ib, 0, 0); const db = ctx.getImageData(0, 0, c.width, c.height).data;
+      let n = 0; for (let i = 0; i < da.length; i += 4) if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 60) n++;
+      return n;
+    }, [sliderClipBefore, sliderClipFocused]);
+    const sliderFocus = await popup.evaluate((n) => {
+      const el = document.getElementById('slider-bass');
+      return { focusVisible: el.matches(':focus-visible'), thumbRing: n > 40, ringPixels: n, value: el.value };
+    }, ringPixels);
+    await popup.keyboard.press('ArrowRight');
+    await sleep(300);
+    const afterArrow = await popup.evaluate(() => document.getElementById('slider-bass').value);
+    const storedAfterArrow = (await storedParams(popup))?.bass;
+    const tabsToPlus = await tabUntil(() => document.activeElement && document.activeElement.matches('.eq-nudge-btn[data-target="slider-bass"][data-action="up"]'));
+    const plusFocus = await popup.evaluate(() => ({ focusVisible: document.activeElement.matches(':focus-visible'), outline: getComputedStyle(document.activeElement).outlineStyle }));
+    await popup.keyboard.press('Space');
+    await sleep(300);
+    const afterSpace = await popup.evaluate(() => document.getElementById('slider-bass').value);
+    const tabsToBand = await tabUntil(() => document.activeElement && document.activeElement.matches('.band-tag[data-band="high"]'));
+    await popup.keyboard.press('Enter');
+    await sleep(300);
+    const bandByKey = await popup.evaluate(() => {
+      const b = document.querySelector('.band-tag[data-band="high"]');
+      return { off: b.classList.contains('off'), pressed: b.getAttribute('aria-pressed') };
+    });
+    await popup.keyboard.press('Enter'); // back on
+    await sleep(200);
+    const tabsToSwitch = await tabUntil(() => document.activeElement && document.activeElement.id === 'toggle-stay-open');
+    const switchRing = await popup.evaluate(() => getComputedStyle(document.getElementById('toggle-stay-open').nextElementSibling).boxShadow !== 'none');
+    const names = await popup.evaluate(() => [...document.querySelectorAll('input[type="range"], button')].filter((el) => !(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent.trim())).map((el) => el.id || el.className));
+    record('W-KEYBOARD', 'Keyboard: Tab reaches the sliders, buttons and switches with a visible ring; arrows move a slider (saved), Space/Enter press buttons; every control has a name',
+      tabsToSlider >= 0 && sliderFocus.focusVisible && sliderFocus.thumbRing && parseFloat(afterArrow) === parseFloat(sliderFocus.value) + 0.5 && storedAfterArrow === parseFloat(afterArrow)
+        && tabsToPlus >= 0 && plusFocus.focusVisible && plusFocus.outline === 'solid' && parseFloat(afterSpace) === parseFloat(afterArrow) + 0.5
+        && tabsToBand >= 0 && bandByKey.off && bandByKey.pressed === 'false' && tabsToSwitch >= 0 && switchRing && names.length === 0 ? 'PASS' : 'FAIL',
+      { tabsToSlider, sliderFocus, afterArrow, storedAfterArrow, tabsToPlus, plusFocus, afterSpace, tabsToBand, bandByKey, tabsToSwitch, switchRing, unnamed: names });
+    await popup.evaluate(() => document.activeElement && document.activeElement.blur());
+  }
 
   // ---- W-BAND-SWITCH-SYNC: a band tag switches that stage off, keeps the value, and persists across reopen ----
-  const midBefore = await popup.evaluate(() => document.getElementById('slider-mid').value);
-  await popup.click('.band-tag[data-band="mid"]');
-  await sleep(400);
-  const midAfter = await popup.evaluate(() => document.getElementById('slider-mid').value);
-  const storedMid = (await storedParams(popup))?.stageBypass;
-  const popup2 = adopt(await openPopup());
-  const reopened = await popup2.evaluate(() => ({
-    tagOff: document.querySelector('.band-tag[data-band="mid"]').classList.contains('off'),
-    rowDimmed: document.querySelector('.eq-row[data-band="mid"]').classList.contains('is-off'),
-    midValue: document.getElementById('slider-mid').value
-  }));
-  await popup2.close();
-  record('W-BAND-SWITCH-SYNC', 'MID tag switches the band off, keeps its value, and shows as off after reopening',
-    storedMid?.mid === true && midBefore === midAfter && reopened.tagOff && reopened.rowDimmed && reopened.midValue === midBefore ? 'PASS' : 'FAIL',
-    { midBefore, midAfter, storedMid, reopened });
-  await popup.click('.band-tag[data-band="mid"]'); // back on
-  await sleep(200);
+  if (want('W-BAND-SWITCH-SYNC')) {
+    const midBefore = await popup.evaluate(() => document.getElementById('slider-mid').value);
+    await popup.click('.band-tag[data-band="mid"]');
+    await sleep(400);
+    const midAfter = await popup.evaluate(() => document.getElementById('slider-mid').value);
+    const storedMid = (await storedParams(popup))?.stageBypass;
+    const popup2 = adopt(await openPopup());
+    const reopened = await popup2.evaluate(() => ({
+      tagOff: document.querySelector('.band-tag[data-band="mid"]').classList.contains('off'),
+      rowDimmed: document.querySelector('.eq-row[data-band="mid"]').classList.contains('is-off'),
+      midValue: document.getElementById('slider-mid').value
+    }));
+    await popup2.close();
+    record('W-BAND-SWITCH-SYNC', 'MID tag switches the band off, keeps its value, and shows as off after reopening',
+      storedMid?.mid === true && midBefore === midAfter && reopened.tagOff && reopened.rowDimmed && reopened.midValue === midBefore ? 'PASS' : 'FAIL',
+      { midBefore, midAfter, storedMid, reopened });
+    await popup.click('.band-tag[data-band="mid"]'); // back on
+    await sleep(200);
+  }
 
   // ---- W-PHYSICS-INLINE: both drawings sit on the main screen; with the EQ off the live strip is still (no fake motion) ----
-  const phys = await popup.evaluate(async () => {
-    const main = document.querySelector('.popup-main').getBoundingClientRect();
-    const lc = document.getElementById('live-canvas').getBoundingClientRect();
-    const bc = document.getElementById('bode-canvas').getBoundingClientRect();
-    const f0 = physics.frames;
-    await new Promise((r) => setTimeout(r, 400));
-    return { liveW: lc.width, liveH: lc.height, bodeW: bc.width, bodeH: bc.height,
-      insideMain: lc.left >= main.left && lc.right <= main.right && bc.left >= main.left && bc.right <= main.right,
-      framesWhileOff: physics.frames - f0, idle: physics.frame === null, readout: document.getElementById('physics-readout').textContent };
-  });
-  record('W-PHYSICS-INLINE', 'Live strip and response curve are on the main screen; nothing animates while the EQ is off',
-    phys.insideMain && phys.liveW > 300 && phys.bodeW > 300 && phys.liveH >= 48 && phys.bodeH >= 44 && phys.framesWhileOff === 0 && phys.idle ? 'PASS' : 'FAIL', phys);
+  if (want('W-PHYSICS-INLINE')) {
+    const phys = await popup.evaluate(async () => {
+      const main = document.querySelector('.popup-main').getBoundingClientRect();
+      const lc = document.getElementById('live-canvas').getBoundingClientRect();
+      const bc = document.getElementById('bode-canvas').getBoundingClientRect();
+      const f0 = physics.frames;
+      await new Promise((r) => setTimeout(r, 400));
+      return { liveW: lc.width, liveH: lc.height, bodeW: bc.width, bodeH: bc.height,
+        insideMain: lc.left >= main.left && lc.right <= main.right && bc.left >= main.left && bc.right <= main.right,
+        framesWhileOff: physics.frames - f0, idle: physics.frame === null, readout: document.getElementById('physics-readout').textContent };
+    });
+    record('W-PHYSICS-INLINE', 'Live strip and response curve are on the main screen; nothing animates while the EQ is off',
+      phys.insideMain && phys.liveW > 300 && phys.bodeW > 300 && phys.liveH >= 48 && phys.bodeH >= 44 && phys.framesWhileOff === 0 && phys.idle ? 'PASS' : 'FAIL', phys);
+  }
 
   // ---- W-CAPTURE-START: tab capture + DSP graph (synthetic tone, muted output) ----
+  const CAPTURE_IDS = [
+    'W-CAPTURE-START', 'W-CLICK-PATH', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-LIVE-SPECTRUM',
+    'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER',
+    'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH',
+    'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-AUDIO-EXTREME', 'W-DYN-METERS-UI',
+    'W-PRESET-SWITCHES', 'W-PRESET-STEP', 'W-EQ-CUT', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART',
+    'W-EQ-AFTER-ICON', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART'
+  ];
+  const NONE = { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false };
+  if (want(...CAPTURE_IDS)) {
   const media = await context.newPage();
   watchRequests(media);
   await media.goto(MEDIA_URL);
@@ -609,19 +632,20 @@ try {
   await sleep(600);
   const graph = await evalOffscreen(`({ isCapturing, ctx: audioCtx && audioCtx.state, rate: audioCtx && audioCtx.sampleRate, dsp: dspPathGain && dspPathGain.gain.value, direct: directPassThroughGain && directPassThroughGain.gain.value, tracks: currentStream && currentStream.getAudioTracks().map(t => t.readyState) })`);
   const captureOk = startRes?.success === true && graph.value?.isCapturing === true && graph.value?.ctx === 'running';
-  record('W-CAPTURE-START', 'EQ attaches to the synthetic tab; offscreen DSP graph runs (the rate follows the Mac\'s output device and is recorded)',
-    captureOk ? 'PASS' : (String(startRes?.error || '').includes('invoked') ? 'BLOCKED' : 'FAIL'),
-    { startRes, graph, note: 'Uses --allowlisted-extension-id to stand in for the toolbar click, which automation cannot perform.' });
+  if (want('W-CAPTURE-START')) {
+    record('W-CAPTURE-START', 'EQ attaches to the synthetic tab; offscreen DSP graph runs (the rate follows the Mac\'s output device and is recorded)',
+      captureOk ? 'PASS' : (String(startRes?.error || '').includes('invoked') ? 'BLOCKED' : 'FAIL'),
+      { startRes, graph, note: 'Uses --allowlisted-extension-id to stand in for the toolbar click, which automation cannot perform.' });
+  }
 
   // ---- W-CLICK-PATH (1.5.2, K-01): the device buffer is the large one and the pitch shifter is parked while no shift is set ----
-  if (captureOk) {
+  if (captureOk && want('W-CLICK-PATH')) {
     const path = await evalOffscreen(`({ base: audioCtx.baseLatency, primed: pitchPrimed, target: pitchTarget(), wet: pitchWetGain && pitchWetGain.gain.value })`);
     const v = path.value || {};
     record('W-CLICK-PATH', 'Large device buffer (no dropouts when the audio thread is briefly late), pitch shifter parked at 0 st',
       v.base >= 0.01 && v.primed === false && v.target === 0 && v.wet === 0 ? 'PASS' : 'FAIL', path);
   }
 
-  const NONE = { hpf: false, bass: false, mid: false, high: false, gain: false, pitch: false };
   if (captureOk) {
     // Levels are read at the exact tone frequencies from the last 16384 output samples (a Blackman-Harris windowed
     // transform at that one frequency), so they do not depend on FFT bin alignment or on the sample rate the graph
@@ -640,139 +664,166 @@ try {
     const measureInput = measure.replace("const tap = (typeof outputSum !== 'undefined' && outputSum) || (typeof outputCeiling !== 'undefined' && outputCeiling) || masterLimiter;", 'const tap = sourceNode;').replace("tap: tap === masterLimiter ? 'limiter' : (typeof outputSum !== 'undefined' && tap === outputSum) ? 'output' : 'ceiling'", "tap: 'source'");
     const setParams = (params) => writeFrom(popup, { type: 'EDIT_PARAMS', params });
 
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(400);
-    const flat = (await evalOffscreen(measure)).value;
-    const source = (await evalOffscreen(measureInput)).value;
+    let flat = null, source = null;
+    if (want('W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-LIVE-SPECTRUM', 'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-DYN-MATCH', 'W-DYN-CEILING-WARM')) {
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(400);
+      flat = (await evalOffscreen(measure)).value;
+      source = (await evalOffscreen(measureInput)).value;
+    }
 
-    await setParams({ bass: 10, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(400);
-    const boosted = (await evalOffscreen(measure)).value;
-    const lift60 = boosted && flat ? boosted.hz60 - flat.hz60 : null;
-    const lift1k = boosted && flat ? boosted.hz1k - flat.hz1k : null;
+    let boosted = null, lift60 = null, lift1k = null;
+    if (want('W-AUDIO-BASS', 'W-LIVE-SPECTRUM', 'W-AUDIO-BAND-SWITCH')) {
+      await setParams({ bass: 10, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(400);
+      boosted = (await evalOffscreen(measure)).value;
+      lift60 = boosted && flat ? boosted.hz60 - flat.hz60 : null;
+      lift1k = boosted && flat ? boosted.hz1k - flat.hz1k : null;
+    }
     // Two long-standing traits of the default path, part of the sound since 1.0 and frozen with it (A-03): the 20 Hz
     // high-pass sits about +0.5 dB at 60 Hz (Web Audio reads a high-pass filter's Q in dB, so 0.707 is a mild resonance),
     // and the safety limiter adds about +0.17 dB of static makeup gain. Hence 0.3 dB at 1 kHz / 8 kHz and +1.0 dB at 60 Hz.
-    record('W-AUDIO-TRANSPARENT', 'Flat settings pass the tone at its original level: input peak 0.15; 1 kHz and 8 kHz within 0.3 dB of the untouched source, 60 Hz within +1.0 / −0.3 dB (the 20 Hz high-pass\'s known bump)',
-      flat && source && Math.abs(flat.peak - 0.15) < 0.01 && Math.abs(flat.hz1k - source.hz1k) < 0.3 && Math.abs(flat.hz8k - source.hz8k) < 0.3 && flat.hz60 - source.hz60 < 1.0 && flat.hz60 - source.hz60 > -0.3 ? 'PASS' : 'FAIL',
-      { source, flat, hpfBumpAt60Hz: flat && source ? +(flat.hz60 - source.hz60).toFixed(2) : null }, 'objective-audio');
-    record('W-AUDIO-BASS', 'Bass +10 dB lifts 60 Hz relative to 1 kHz (objective FFT, final output)',
-      lift60 !== null && lift60 > 6 && Math.abs(lift1k) < 2 ? 'PASS' : 'FAIL', { flat, boosted, lift60: lift60?.toFixed(1), lift1k: lift1k?.toFixed(1) }, 'objective-audio');
+    if (want('W-AUDIO-TRANSPARENT')) {
+      record('W-AUDIO-TRANSPARENT', 'Flat settings pass the tone at its original level: input peak 0.15; 1 kHz and 8 kHz within 0.3 dB of the untouched source, 60 Hz within +1.0 / −0.3 dB (the 20 Hz high-pass\'s known bump)',
+        flat && source && Math.abs(flat.peak - 0.15) < 0.01 && Math.abs(flat.hz1k - source.hz1k) < 0.3 && Math.abs(flat.hz8k - source.hz8k) < 0.3 && flat.hz60 - source.hz60 < 1.0 && flat.hz60 - source.hz60 > -0.3 ? 'PASS' : 'FAIL',
+        { source, flat, hpfBumpAt60Hz: flat && source ? +(flat.hz60 - source.hz60).toFixed(2) : null }, 'objective-audio');
+    }
+    if (want('W-AUDIO-BASS')) {
+      record('W-AUDIO-BASS', 'Bass +10 dB lifts 60 Hz relative to 1 kHz (objective FFT, final output)',
+        lift60 !== null && lift60 > 6 && Math.abs(lift1k) < 2 ? 'PASS' : 'FAIL', { flat, boosted, lift60: lift60?.toFixed(1), lift1k: lift1k?.toFixed(1) }, 'objective-audio');
+    }
 
     // ---- W-LIVE-SPECTRUM: the screen's live strip shows the real audio: tone peaks on the input, the bass lift on the output ----
     // The synthetic player was the last tab opened. A hidden popup can receive
     // spectrum data but no animation frames, so test the strip as a visible UI.
-    await popup.bringToFront();
-    await sleep(1800); // the popup notices capture via its 1 s poll, then frames flow at ~15 fps
-    const live = await popup.evaluate(async () => {
-      const f0 = physics.frames;
-      await new Promise((r) => setTimeout(r, 500));
-      const fr = physics.frame;
-      if (!fr) return { hasFrame: false, framesAdvanced: physics.frames - f0 };
-      const idx = (hz) => Math.min(71, Math.floor(Math.log(hz / 20) / Math.log(1000) * 72));
-      const i60 = idx(60), i1k = idx(1000), i8k = idx(8000), iQuiet = idx(300);
-      return { hasFrame: true, framesAdvanced: physics.frames - f0,
-        in60: fr.input[i60], inQuiet: fr.input[iQuiet], in1k: fr.input[i1k], in8k: fr.input[i8k],
-        out60: fr.output[i60], out1k: fr.output[i1k], liftShown60: +(fr.output[i60] - fr.input[i60]).toFixed(1), liftShown1k: +(fr.output[i1k] - fr.input[i1k]).toFixed(1) };
-    });
-    record('W-LIVE-SPECTRUM', 'Live strip is real: input shows the tone peaks (60 Hz, 1 kHz, 8 kHz) and the output shows the +10 dB bass lift at 60 Hz only',
-      live.hasFrame && live.framesAdvanced > 3 && live.in60 - live.inQuiet > 20 && live.in1k - live.inQuiet > 20 && live.in8k - live.inQuiet > 20
-        && live.liftShown60 > 6 && Math.abs(live.liftShown1k) < 2 ? 'PASS' : 'FAIL', live, 'objective-audio');
-    await shot(popup, 'popup-live.png');
+    if (want('W-LIVE-SPECTRUM')) {
+      await popup.bringToFront();
+      await sleep(1800); // the popup notices capture via its 1 s poll, then frames flow at ~15 fps
+      const live = await popup.evaluate(async () => {
+        const f0 = physics.frames;
+        await new Promise((r) => setTimeout(r, 500));
+        const fr = physics.frame;
+        if (!fr) return { hasFrame: false, framesAdvanced: physics.frames - f0 };
+        const idx = (hz) => Math.min(71, Math.floor(Math.log(hz / 20) / Math.log(1000) * 72));
+        const i60 = idx(60), i1k = idx(1000), i8k = idx(8000), iQuiet = idx(300);
+        return { hasFrame: true, framesAdvanced: physics.frames - f0,
+          in60: fr.input[i60], inQuiet: fr.input[iQuiet], in1k: fr.input[i1k], in8k: fr.input[i8k],
+          out60: fr.output[i60], out1k: fr.output[i1k], liftShown60: +(fr.output[i60] - fr.input[i60]).toFixed(1), liftShown1k: +(fr.output[i1k] - fr.input[i1k]).toFixed(1) };
+      });
+      record('W-LIVE-SPECTRUM', 'Live strip is real: input shows the tone peaks (60 Hz, 1 kHz, 8 kHz) and the output shows the +10 dB bass lift at 60 Hz only',
+        live.hasFrame && live.framesAdvanced > 3 && live.in60 - live.inQuiet > 20 && live.in1k - live.inQuiet > 20 && live.in8k - live.inQuiet > 20
+          && live.liftShown60 > 6 && Math.abs(live.liftShown1k) < 2 ? 'PASS' : 'FAIL', live, 'objective-audio');
+      await shot(popup, 'popup-live.png');
+    }
 
     // ---- W-AUDIO-BAND-SWITCH: LOW off keeps the slider at +10 but removes the lift ----
-    await setParams({ bass: 10, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: { ...NONE, bass: true } });
-    await sleep(400);
-    const bassOff = (await evalOffscreen(measure)).value;
-    const liftOff = bassOff && flat ? bassOff.hz60 - flat.hz60 : null;
-    record('W-AUDIO-BAND-SWITCH', 'With the LOW band switched off, bass +10 dB has no effect (60 Hz back to flat)',
-      liftOff !== null && Math.abs(liftOff) < 1 && lift60 > 6 ? 'PASS' : 'FAIL', { flat, bassOff, liftWithBandOff: liftOff?.toFixed(1), liftWithBandOn: lift60?.toFixed(1) }, 'objective-audio');
+    if (want('W-AUDIO-BAND-SWITCH')) {
+      await setParams({ bass: 10, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: { ...NONE, bass: true } });
+      await sleep(400);
+      const bassOff = (await evalOffscreen(measure)).value;
+      const liftOff = bassOff && flat ? bassOff.hz60 - flat.hz60 : null;
+      record('W-AUDIO-BAND-SWITCH', 'With the LOW band switched off, bass +10 dB has no effect (60 Hz back to flat)',
+        liftOff !== null && Math.abs(liftOff) < 1 && lift60 > 6 ? 'PASS' : 'FAIL', { flat, bassOff, liftWithBandOff: liftOff?.toFixed(1), liftWithBandOn: lift60?.toFixed(1) }, 'objective-audio');
+    }
 
-    await setParams({ bass: 0, hpf: 200, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(500);
-    const hpf = (await evalOffscreen(measure)).value;
-    const cut60 = hpf && flat ? flat.hz60 - hpf.hz60 : null;
-    record('W-AUDIO-HPF', 'HPF at 200 Hz attenuates 60 Hz by >15 dB (objective FFT)',
-      cut60 !== null && cut60 > 15 ? 'PASS' : 'FAIL', { flat, hpf200: hpf, cut60: cut60?.toFixed(1) }, 'objective-audio');
+    if (want('W-AUDIO-HPF')) {
+      await setParams({ bass: 0, hpf: 200, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(500);
+      const hpf = (await evalOffscreen(measure)).value;
+      const cut60 = hpf && flat ? flat.hz60 - hpf.hz60 : null;
+      record('W-AUDIO-HPF', 'HPF at 200 Hz attenuates 60 Hz by >15 dB (objective FFT)',
+        cut60 !== null && cut60 > 15 ? 'PASS' : 'FAIL', { flat, hpf200: hpf, cut60: cut60?.toFixed(1) }, 'objective-audio');
+    }
 
     // ---- W-PITCH: Pitch shifts the key, not the speed (P-01, 1.4.0): +12 st moves the 1 kHz tone to 2 kHz and −12 st to
     // 500 Hz at the final output, the page keeps playing at normal speed, and 0 st or the band switch routes around the shifter ----
     const pitchRouting = async () => (await evalOffscreen(`({ available: !!pitchNode, error: pitchError, wet: pitchWetGain && +pitchWetGain.gain.value.toFixed(2), dry: pitchDryGain && +pitchDryGain.gain.value.toFixed(2) })`)).value;
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(800);
-    const up = (await evalOffscreen(measure)).value;
-    const upRouting = await pitchRouting();
-    const pageRate = await media.evaluate(() => document.getElementById('a').playbackRate);
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: -12, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(800);
-    const down = (await evalOffscreen(measure)).value;
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: { ...NONE, pitch: true } });
-    await sleep(500);
-    const pitchOff = (await evalOffscreen(measure)).value;
-    const offRouting = await pitchRouting();
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(500);
-    const zero = (await evalOffscreen(measure)).value;
-    const zeroRouting = await pitchRouting();
-    const tagFits = await popup.evaluate(() => { const t = document.querySelector('.band-tag[data-band="pitch"]'); return t.scrollWidth <= t.clientWidth + 1; });
-    const moved = !!(up && down && flat) && up.hz2k > flat.hz1k - 4 && up.hz1k < flat.hz1k - 15 && down.hz500 > flat.hz1k - 4 && down.hz1k < flat.hz1k - 15;
-    const level = !!(up && down) && up.peak > 0.05 && up.peak < 0.35 && down.peak > 0.05 && down.peak < 0.35;
-    record('W-PITCH', 'Pitch +12 st moves the 1 kHz tone to 2 kHz and −12 st to 500 Hz (objective FFT, final output) while the page plays at normal speed; the band switch and 0 st route around the shifter; PITCH tag fits',
-      moved && level && upRouting?.available === true && upRouting.wet === 1 && upRouting.dry === 0 && pageRate === 1
-        && offRouting?.dry === 1 && Math.abs(pitchOff.hz1k - flat.hz1k) < 1 && zeroRouting?.dry === 1 && Math.abs(zero.hz1k - flat.hz1k) < 1 && tagFits ? 'PASS' : 'FAIL',
-      { flat, up, down, pitchOff, zero, upRouting, offRouting, zeroRouting, pageRate, tagFits }, 'objective-audio');
+    if (want('W-PITCH')) {
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(800);
+      const up = (await evalOffscreen(measure)).value;
+      const upRouting = await pitchRouting();
+      const pageRate = await media.evaluate(() => document.getElementById('a').playbackRate);
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: -12, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(800);
+      const down = (await evalOffscreen(measure)).value;
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: { ...NONE, pitch: true } });
+      await sleep(500);
+      const pitchOff = (await evalOffscreen(measure)).value;
+      const offRouting = await pitchRouting();
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(500);
+      const zero = (await evalOffscreen(measure)).value;
+      const zeroRouting = await pitchRouting();
+      const tagFits = await popup.evaluate(() => { const t = document.querySelector('.band-tag[data-band="pitch"]'); return t.scrollWidth <= t.clientWidth + 1; });
+      const moved = !!(up && down && flat) && up.hz2k > flat.hz1k - 4 && up.hz1k < flat.hz1k - 15 && down.hz500 > flat.hz1k - 4 && down.hz1k < flat.hz1k - 15;
+      const level = !!(up && down) && up.peak > 0.05 && up.peak < 0.35 && down.peak > 0.05 && down.peak < 0.35;
+      record('W-PITCH', 'Pitch +12 st moves the 1 kHz tone to 2 kHz and −12 st to 500 Hz (objective FFT, final output) while the page plays at normal speed; the band switch and 0 st route around the shifter; PITCH tag fits',
+        moved && level && upRouting?.available === true && upRouting.wet === 1 && upRouting.dry === 0 && pageRate === 1
+          && offRouting?.dry === 1 && Math.abs(pitchOff.hz1k - flat.hz1k) < 1 && zeroRouting?.dry === 1 && Math.abs(zero.hz1k - flat.hz1k) < 1 && tagFits ? 'PASS' : 'FAIL',
+        { flat, up, down, pitchOff, zero, upRouting, offRouting, zeroRouting, pageRate, tagFits }, 'objective-audio');
+    }
 
     // ---- W-PITCH-RECOVER (1.5.2): a jump across the whole range (−12 to +12 st) can run the shifter dry; it must come
     // back by itself (the unshifted path holds at least 0.5 s, then the shifted path reopens) and end up shifted ----
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: -12, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(1500);
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(3000);
-    const jumped = (await evalOffscreen(measure)).value;
-    const jumpedRouting = await pitchRouting();
-    const jumpedPrimed = (await evalOffscreen('pitchPrimed')).value;
-    await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(800);
-    const parkedAgain = (await evalOffscreen(`({ primed: pitchPrimed, target: pitchTarget(), param: pitchNode && pitchNode.parameters.get('semitones').value })`)).value;
-    record('W-PITCH-RECOVER', 'After a jump from −12 to +12 st the shifted path is open again within 3 s and the tone is at 2 kHz; back at 0 st the shifter parks',
-      jumpedRouting?.wet === 1 && jumpedRouting?.dry === 0 && jumpedPrimed === true && !!jumped && jumped.hz2k > flat.hz1k - 4 && jumped.hz1k < flat.hz1k - 15
-        && parkedAgain?.primed === false && parkedAgain?.target === 0 && parkedAgain?.param === 0 ? 'PASS' : 'FAIL',
-      { jumped, jumpedRouting, jumpedPrimed, parkedAgain }, 'objective-audio');
+    if (want('W-PITCH-RECOVER')) {
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: -12, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(1500);
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 12, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(3000);
+      const jumped = (await evalOffscreen(measure)).value;
+      const jumpedRouting = await pitchRouting();
+      const jumpedPrimed = (await evalOffscreen('pitchPrimed')).value;
+      await setParams({ bass: 0, hpf: 20, mid: 0, high: 0, gain: 1, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(800);
+      const parkedAgain = (await evalOffscreen(`({ primed: pitchPrimed, target: pitchTarget(), param: pitchNode && pitchNode.parameters.get('semitones').value })`)).value;
+      record('W-PITCH-RECOVER', 'After a jump from −12 to +12 st the shifted path is open again within 3 s and the tone is at 2 kHz; back at 0 st the shifter parks',
+        jumpedRouting?.wet === 1 && jumpedRouting?.dry === 0 && jumpedPrimed === true && !!jumped && jumped.hz2k > flat.hz1k - 4 && jumped.hz1k < flat.hz1k - 15
+          && parkedAgain?.primed === false && parkedAgain?.target === 0 && parkedAgain?.param === 0 ? 'PASS' : 'FAIL',
+        { jumped, jumpedRouting, jumpedPrimed, parkedAgain }, 'objective-audio');
+    }
 
-    await setParams({ bass: 14, hpf: 20, mid: 6, high: 6, gain: 2.5, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
-    await sleep(500);
-    const hot = (await evalOffscreen(measure)).value;
-    record('W-AUDIO-LIMITER', 'Worst-case settings (bass +14, mid/high +6, 250%) never exceed -0.3 dBFS at the output',
-      hot && hot.peak <= 0.967 ? 'PASS' : 'FAIL', { hot, note: 'linear sample peak; 0.966 = -0.3 dBFS, 1.0 = 0 dBFS' }, 'objective-audio');
+    let hot = null;
+    if (want('W-AUDIO-LIMITER', 'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM')) {
+      await setParams({ bass: 14, hpf: 20, mid: 6, high: 6, gain: 2.5, semitones: 0, autoBalance: false, bypass: false, stageBypass: NONE });
+      await sleep(500);
+      hot = (await evalOffscreen(measure)).value;
+      if (want('W-AUDIO-LIMITER')) {
+        record('W-AUDIO-LIMITER', 'Worst-case settings (bass +14, mid/high +6, 250%) never exceed -0.3 dBFS at the output',
+          hot && hot.peak <= 0.967 ? 'PASS' : 'FAIL', { hot, note: 'linear sample peak; 0.966 = -0.3 dBFS, 1.0 = 0 dBFS' }, 'objective-audio');
+      }
+    }
 
     // ---- W-DYN-BASELINE: the sound of 1.4.0, measured. Six settings (AUTO off and on) at the final output; every later
     // build must reproduce them in its default modes (the user's rule of 2026-10-04: nothing about the audio processing
     // changes without asking). ----
     const scenario = async (params, settle = 700) => { await setParams(params); await sleep(settle); return (await evalOffscreen(measure)).value; };
     const BASE = { hpf: 20, mid: 0, high: 0, semitones: 0, bypass: false, stageBypass: NONE };
-    const baselineSet = {
-      flatOff: { ...BASE, bass: 0, gain: 1, autoBalance: false },
-      bass10Off: { ...BASE, bass: 10, gain: 1, autoBalance: false },
-      hotOff: { ...BASE, bass: 14, mid: 6, high: 6, gain: 2.5, autoBalance: false },
-      flatAuto: { ...BASE, bass: 0, gain: 1, autoBalance: true },
-      heavyAuto: { ...BASE, bass: 14, gain: 1.5, autoBalance: true },
-      deepAuto: { ...BASE, bass: 8, hpf: 25, high: 1, gain: 1, autoBalance: true }
-    };
-    const baselineNow = {};
-    for (const [name, p] of Object.entries(baselineSet)) baselineNow[name] = await scenario(p);
-    // Provenance: the first constants were FFT-bin readings taken on 1.4.0 at 48 kHz (tests/results/baseline-140-dyn), and
-    // 1.5.0 reproduced all six with no difference (tests/results/review-v1.5.0). The readings below are the exact-frequency
-    // measurement of that same, proven-identical default path, so they hold at any sample rate (re-derived 2026-10-04).
-    const BASELINE_140 = { flatOff: { hz60: -25.3, hz1k: -25.8, hz8k: -25.8, peak: 0.149 }, bass10Off: { hz60: -16, hz1k: -25.8, hz8k: -25.8, peak: 0.253 }, hotOff: { hz60: -4.9, hz1k: -12.4, hz8k: -12.9, peak: 0.965 }, flatAuto: { hz60: -22.5, hz1k: -23, hz8k: -23, peak: 0.207 }, heavyAuto: { hz60: -6.7, hz1k: -20.1, hz8k: -20.1, peak: 0.647 }, deepAuto: { hz60: -14.9, hz1k: -23.2, hz8k: -22.3, peak: 0.317 } }; // 48 kHz run of 2026-10-04 (tests/results/candidate-151c)
-    // The levels are rate-independent; a sample peak is not (a finer grid lands nearer each crest). Peaks at 96 kHz were
-    // measured on 1.5.1 itself, unchanged since 1.4.0 (tests/results/control-1.5.1-96k, 2026-10-10); other rates: levels only.
-    const PEAK_96K = { flatOff: 0.155, bass10Off: 0.26, hotOff: 0.965, flatAuto: 0.216, heavyAuto: 0.658, deepAuto: 0.324 };
-    const rateNow = baselineNow.flatOff?.rate;
-    const peakOf = (k) => rateNow === 48000 ? BASELINE_140[k].peak : rateNow === 96000 ? PEAK_96K[k] : null;
-    const same = (a, b, k) => !!a && !!b && ['hz60', 'hz1k', 'hz8k'].every((m) => Math.abs(a[m] - b[m]) <= 0.3) && (peakOf(k) === null || Math.abs(a.peak - peakOf(k)) <= 0.004);
-    const baselineDiff = BASELINE_140 ? Object.keys(baselineSet).filter((k) => !same(baselineNow[k], BASELINE_140[k], k)) : Object.keys(baselineSet);
-    record('W-DYN-BASELINE', 'Default modes reproduce the measured sound of 1.4.0: six settings (AUTO off and on), 60 Hz / 1 kHz / 8 kHz within 0.3 dB and peak within 0.004 at the final output',
-      BASELINE_140 && baselineDiff.length === 0 ? 'PASS' : 'FAIL', { baselineNow, baseline140: BASELINE_140, peak96k: PEAK_96K, rate: rateNow, peaksCompared: peakOf('flatOff') !== null, differs: baselineDiff }, 'objective-audio');
+    if (want('W-DYN-BASELINE')) {
+      const baselineSet = {
+        flatOff: { ...BASE, bass: 0, gain: 1, autoBalance: false },
+        bass10Off: { ...BASE, bass: 10, gain: 1, autoBalance: false },
+        hotOff: { ...BASE, bass: 14, mid: 6, high: 6, gain: 2.5, autoBalance: false },
+        flatAuto: { ...BASE, bass: 0, gain: 1, autoBalance: true },
+        heavyAuto: { ...BASE, bass: 14, gain: 1.5, autoBalance: true },
+        deepAuto: { ...BASE, bass: 8, hpf: 25, high: 1, gain: 1, autoBalance: true }
+      };
+      const baselineNow = {};
+      for (const [name, p] of Object.entries(baselineSet)) baselineNow[name] = await scenario(p);
+      // Provenance: the first constants were FFT-bin readings taken on 1.4.0 at 48 kHz (tests/results/baseline-140-dyn), and
+      // 1.5.0 reproduced all six with no difference (tests/results/review-v1.5.0). The readings below are the exact-frequency
+      // measurement of that same, proven-identical default path, so they hold at any sample rate (re-derived 2026-10-04).
+      const BASELINE_140 = { flatOff: { hz60: -25.3, hz1k: -25.8, hz8k: -25.8, peak: 0.149 }, bass10Off: { hz60: -16, hz1k: -25.8, hz8k: -25.8, peak: 0.253 }, hotOff: { hz60: -4.9, hz1k: -12.4, hz8k: -12.9, peak: 0.965 }, flatAuto: { hz60: -22.5, hz1k: -23, hz8k: -23, peak: 0.207 }, heavyAuto: { hz60: -6.7, hz1k: -20.1, hz8k: -20.1, peak: 0.647 }, deepAuto: { hz60: -14.9, hz1k: -23.2, hz8k: -22.3, peak: 0.317 } }; // 48 kHz run of 2026-10-04 (tests/results/candidate-151c)
+      // The levels are rate-independent; a sample peak is not (a finer grid lands nearer each crest). Peaks at 96 kHz were
+      // measured on 1.5.1 itself, unchanged since 1.4.0 (tests/results/control-1.5.1-96k, 2026-10-10); other rates: levels only.
+      const PEAK_96K = { flatOff: 0.155, bass10Off: 0.26, hotOff: 0.965, flatAuto: 0.216, heavyAuto: 0.658, deepAuto: 0.324 };
+      const rateNow = baselineNow.flatOff?.rate;
+      const peakOf = (k) => rateNow === 48000 ? BASELINE_140[k].peak : rateNow === 96000 ? PEAK_96K[k] : null;
+      const same = (a, b, k) => !!a && !!b && ['hz60', 'hz1k', 'hz8k'].every((m) => Math.abs(a[m] - b[m]) <= 0.3) && (peakOf(k) === null || Math.abs(a.peak - peakOf(k)) <= 0.004);
+      const baselineDiff = BASELINE_140 ? Object.keys(baselineSet).filter((k) => !same(baselineNow[k], BASELINE_140[k], k)) : Object.keys(baselineSet);
+      record('W-DYN-BASELINE', 'Default modes reproduce the measured sound of 1.4.0: six settings (AUTO off and on), 60 Hz / 1 kHz / 8 kHz within 0.3 dB and peak within 0.004 at the final output',
+        BASELINE_140 && baselineDiff.length === 0 ? 'PASS' : 'FAIL', { baselineNow, baseline140: BASELINE_140, peak96k: PEAK_96K, rate: rateNow, peaksCompared: peakOf('flatOff') !== null, differs: baselineDiff }, 'objective-audio');
+    }
 
     // ---- W-DYN-*: the switchable alternatives (1.5.0, D-01), each measured at the final output ----
     const setDyn = (d) => writeFrom(popup, { type: 'EDIT_DYNAMICS', dynamics: d });
@@ -786,186 +837,208 @@ try {
     // W-DYN-LEVELER-BASS: "Bass only" turns the boosted 60 Hz down and leaves 1 kHz and 8 kHz exactly as with AUTO off;
     // "Full band" (the original) moves everything.
     const heavy1 = { ...BASE, bass: 14, gain: 1 };
-    const autoOff = await scenario({ ...heavy1, autoBalance: false });
-    await setDyn({ ...DEFAULT_DYN, leveler: 'bass' });
-    const bassMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
-    const bassState = await dynState();
-    await setDyn({ ...DEFAULT_DYN, leveler: 'full' });
-    const fullMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
-    const fullState = await dynState();
-    record('W-DYN-LEVELER-BASS', 'AUTO "Bass only": with bass +14 dB it turns 60 Hz down by 2 dB or more while 1 kHz and 8 kHz stay within 0.5 dB of AUTO off; "Full band" moves 1 kHz as well (objective FFT); routing and meter agree',
-      !!(autoOff && bassMode && fullMode) && bassMode.hz60 <= autoOff.hz60 - 2 && Math.abs(bassMode.hz1k - autoOff.hz1k) <= 0.5 && Math.abs(bassMode.hz8k - autoOff.hz8k) <= 0.5
-        && Math.abs(fullMode.hz1k - autoOff.hz1k) > 1 && bassState?.eff?.leveler === 'bass' && bassState.band === 1 && bassState.wet === 0 && bassState.meters?.leveler >= 1
-        && fullState?.band === 0 && fullState.wet === 1 ? 'PASS' : 'FAIL',
-      { autoOff, bassMode, fullMode, bassState, fullState, cut60: +(autoOff.hz60 - bassMode.hz60).toFixed(1) }, 'objective-audio');
+    let autoOff = null, fullMode = null, fullState = null;
+    if (want('W-DYN-LEVELER-BASS', 'W-DYN-MATCH')) {
+      autoOff = await scenario({ ...heavy1, autoBalance: false });
+    }
+    if (want('W-DYN-LEVELER-BASS')) {
+      await setDyn({ ...DEFAULT_DYN, leveler: 'bass' });
+      const bassMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
+      const bassState = await dynState();
+      await setDyn({ ...DEFAULT_DYN, leveler: 'full' });
+      fullMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
+      fullState = await dynState();
+      record('W-DYN-LEVELER-BASS', 'AUTO "Bass only": with bass +14 dB it turns 60 Hz down by 2 dB or more while 1 kHz and 8 kHz stay within 0.5 dB of AUTO off; "Full band" moves 1 kHz as well (objective FFT); routing and meter agree',
+        !!(autoOff && bassMode && fullMode) && bassMode.hz60 <= autoOff.hz60 - 2 && Math.abs(bassMode.hz1k - autoOff.hz1k) <= 0.5 && Math.abs(bassMode.hz8k - autoOff.hz8k) <= 0.5
+          && Math.abs(fullMode.hz1k - autoOff.hz1k) > 1 && bassState?.eff?.leveler === 'bass' && bassState.band === 1 && bassState.wet === 0 && bassState.meters?.leveler >= 1
+          && fullState?.band === 0 && fullState.wet === 1 ? 'PASS' : 'FAIL',
+        { autoOff, bassMode, fullMode, bassState, fullState, cut60: +(autoOff.hz60 - bassMode.hz60).toFixed(1) }, 'objective-audio');
+    } else if (want('W-DYN-LEVELER-SLOW')) {
+      await setDyn({ ...DEFAULT_DYN, leveler: 'full' });
+      fullMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
+      fullState = await dynState();
+    }
 
     // W-DYN-LEVELER-SLOW: "Slow release" is the same compressor with a 0.6 s release: the same steady level, a slower
     // recovery. The recovery is read from the output envelope (RMS every 25 ms after all three boosts are removed, inside
     // the engine so both timings are comparable); the node's own `reduction` readout cannot be used, Chrome smooths it
     // with a 0.33 s metering constant of its own.
-    const heavy3 = { ...BASE, bass: 14, mid: 6, high: 6, gain: 1, autoBalance: true };
-    const recoverySnippet = `(async () => {
-      const n = audioCtx.sampleRate > 60000 ? 4096 : 2048; // about 43 ms at 48 or 96 kHz (a 21 ms window at 96 kHz was too noisy)
-      const an = audioCtx.createAnalyser(); an.fftSize = n; an.smoothingTimeConstant = 0; outputSum.connect(an);
-      const buf = new Float32Array(n);
-      const rms = () => { an.getFloatTimeDomainData(buf); let s = 0; for (const v of buf) s += v * v; return Math.sqrt(s / buf.length); };
-      updateParams({ bass: 0, mid: 0, high: 0 });
-      const out = []; for (let i = 0; i < 56; i++) { await new Promise(r => setTimeout(r, 25)); out.push(+rms().toFixed(4)); }
-      outputSum.disconnect(an); return out; })()`;
-    // After the boosts go (a 30 ms ramp) the level settles; while the gain is still recovering the output sits below its
-    // final value. The deficit summed over 100 to 350 ms after the step is the measure: near zero when the gain has already
-    // recovered during the ramp (0.2 s release), clearly positive when it has not (0.6 s release).
-    const deficit = (arr) => {
-      if (!arr || arr.length < 24) return { deficit: -1, minAfter100ms: 0, end: 0 };
-      const vEnd = arr.slice(-8).reduce((a, b) => a + b, 0) / 8;
-      let d = 0, mn = Infinity;
-      for (let k = 4; k <= 14; k++) { d += Math.max(0, vEnd - arr[k]) / vEnd; if (arr[k] < mn) mn = arr[k]; }
-      return { deficit: +d.toFixed(3), minAfter100ms: mn, end: +vEnd.toFixed(4), minBelowEndPct: +((1 - mn / vEnd) * 100).toFixed(1) };
-    };
-    await setDyn({ ...DEFAULT_DYN, leveler: 'full' });
-    await scenario(heavy3, 1200);
-    const fastRecovery = (await evalOffscreen(recoverySnippet)).value;
-    await setDyn({ ...DEFAULT_DYN, leveler: 'slow' });
-    const slowMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
-    const slowState = await dynState();
-    await scenario(heavy3, 1200);
-    const slowRecovery = (await evalOffscreen(recoverySnippet)).value;
-    await setDyn(DEFAULT_DYN);
-    await sleep(300);
-    const afterSlow = await dynState();
-    const dFast = deficit(fastRecovery), dSlow = deficit(slowRecovery);
-    record('W-DYN-LEVELER-SLOW', 'AUTO "Slow release": release 0.6 s instead of 0.2 s; the steady level is the same as "Full band" within 0.3 dB; after the boosts are removed the output stays measurably lower for longer (deficit over 100 to 350 ms at least 0.05 above "Full band"); back to "Full band" restores 0.2 s',
-      !!(slowMode && fullMode) && Math.abs(slowMode.hz60 - fullMode.hz60) <= 0.3 && Math.abs(slowMode.hz1k - fullMode.hz1k) <= 0.3 && slowState?.release === 0.6 && afterSlow?.release === 0.2
-        && dFast.deficit >= 0 && dSlow.deficit >= dFast.deficit + 0.05 ? 'PASS' : 'FAIL',
-      { fullMode, slowMode, releaseSlow: slowState?.release, releaseAfter: afterSlow?.release, recovery: { full: dFast, slow: dSlow }, envelopeFull: fastRecovery, envelopeSlow: slowRecovery, note: 'RMS every 25 ms after bass/mid/high go from +14/+6/+6 to 0 with AUTO on' }, 'objective-audio');
+    if (want('W-DYN-LEVELER-SLOW')) {
+      const heavy3 = { ...BASE, bass: 14, mid: 6, high: 6, gain: 1, autoBalance: true };
+      const recoverySnippet = `(async () => {
+        const n = audioCtx.sampleRate > 60000 ? 4096 : 2048; // about 43 ms at 48 or 96 kHz (a 21 ms window at 96 kHz was too noisy)
+        const an = audioCtx.createAnalyser(); an.fftSize = n; an.smoothingTimeConstant = 0; outputSum.connect(an);
+        const buf = new Float32Array(n);
+        const rms = () => { an.getFloatTimeDomainData(buf); let s = 0; for (const v of buf) s += v * v; return Math.sqrt(s / buf.length); };
+        updateParams({ bass: 0, mid: 0, high: 0 });
+        const out = []; for (let i = 0; i < 56; i++) { await new Promise(r => setTimeout(r, 25)); out.push(+rms().toFixed(4)); }
+        outputSum.disconnect(an); return out; })()`;
+      // After the boosts go (a 30 ms ramp) the level settles; while the gain is still recovering the output sits below its
+      // final value. The deficit summed over 100 to 350 ms after the step is the measure: near zero when the gain has already
+      // recovered during the ramp (0.2 s release), clearly positive when it has not (0.6 s release).
+      const deficit = (arr) => {
+        if (!arr || arr.length < 24) return { deficit: -1, minAfter100ms: 0, end: 0 };
+        const vEnd = arr.slice(-8).reduce((a, b) => a + b, 0) / 8;
+        let d = 0, mn = Infinity;
+        for (let k = 4; k <= 14; k++) { d += Math.max(0, vEnd - arr[k]) / vEnd; if (arr[k] < mn) mn = arr[k]; }
+        return { deficit: +d.toFixed(3), minAfter100ms: mn, end: +vEnd.toFixed(4), minBelowEndPct: +((1 - mn / vEnd) * 100).toFixed(1) };
+      };
+      await setDyn({ ...DEFAULT_DYN, leveler: 'full' });
+      await scenario(heavy3, 1200);
+      const fastRecovery = (await evalOffscreen(recoverySnippet)).value;
+      await setDyn({ ...DEFAULT_DYN, leveler: 'slow' });
+      const slowMode = await scenario({ ...heavy1, autoBalance: true }, 1000);
+      const slowState = await dynState();
+      await scenario(heavy3, 1200);
+      const slowRecovery = (await evalOffscreen(recoverySnippet)).value;
+      await setDyn(DEFAULT_DYN);
+      await sleep(300);
+      const afterSlow = await dynState();
+      const dFast = deficit(fastRecovery), dSlow = deficit(slowRecovery);
+      record('W-DYN-LEVELER-SLOW', 'AUTO "Slow release": release 0.6 s instead of 0.2 s; the steady level is the same as "Full band" within 0.3 dB; after the boosts are removed the output stays measurably lower for longer (deficit over 100 to 350 ms at least 0.05 above "Full band"); back to "Full band" restores 0.2 s',
+        !!(slowMode && fullMode) && Math.abs(slowMode.hz60 - fullMode.hz60) <= 0.3 && Math.abs(slowMode.hz1k - fullMode.hz1k) <= 0.3 && slowState?.release === 0.6 && afterSlow?.release === 0.2
+          && dFast.deficit >= 0 && dSlow.deficit >= dFast.deficit + 0.05 ? 'PASS' : 'FAIL',
+        { fullMode, slowMode, releaseSlow: slowState?.release, releaseAfter: afterSlow?.release, recovery: { full: dFast, slow: dSlow }, envelopeFull: fastRecovery, envelopeSlow: slowRecovery, note: 'RMS every 25 ms after bass/mid/high go from +14/+6/+6 to 0 with AUTO on' }, 'objective-audio');
+    }
 
     // W-DYN-MATCH: the loudness match brings the K-weighted level of bass +14 dB back to the untouched level (within 1 dB).
     // K-weighting (ITU-R BS.1770) evaluated at the three tones with the same filter design the worklet uses.
-    const rate = fullState?.rate || 48000;
-    const rbj = (type, f0, Q, fs, gainDb = 0) => {
-      const w0 = 2 * Math.PI * f0 / fs, cosw = Math.cos(w0), sinw = Math.sin(w0), alpha = sinw / (2 * Q);
-      let b0, b1, b2, a0, a1, a2;
-      if (type === 'highpass') { b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2; a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha; }
-      else { const A = Math.pow(10, gainDb / 40), sA = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) + (A - 1) * cosw + sA); b1 = -2 * A * ((A - 1) + (A + 1) * cosw); b2 = A * ((A + 1) + (A - 1) * cosw - sA); a0 = (A + 1) - (A - 1) * cosw + sA; a1 = 2 * ((A - 1) - (A + 1) * cosw); a2 = (A + 1) - (A - 1) * cosw - sA; }
-      return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
-    };
-    const magDb = (c, f, fs) => { const w = 2 * Math.PI * f / fs; const nr = c.b0 + c.b1 * Math.cos(w) + c.b2 * Math.cos(2 * w), ni = -(c.b1 * Math.sin(w) + c.b2 * Math.sin(2 * w)); const dr = 1 + c.a1 * Math.cos(w) + c.a2 * Math.cos(2 * w), di = -(c.a1 * Math.sin(w) + c.a2 * Math.sin(2 * w)); return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di)); };
-    const kShelf = rbj('highshelf', 1681.974450955533, 0.7071752369554196, rate, 3.999843853973347), kHpf = rbj('highpass', 38.13547087602444, 0.5003270373238773, rate);
-    const kW = (f) => magDb(kShelf, f, rate) + magDb(kHpf, f, rate);
-    const loud = (m) => 10 * Math.log10([[60, m.hz60], [1000, m.hz1k], [8000, m.hz8k]].reduce((acc, [f, lvl]) => acc + Math.pow(10, (lvl + kW(f)) / 10), 0));
-    await setDyn({ ...DEFAULT_DYN, match: true });
-    const matched = await scenario({ ...heavy1, autoBalance: false }, 4000);
-    const matchState = await dynState();
-    await setDyn(DEFAULT_DYN);
-    const unmatched = await scenario({ ...heavy1, autoBalance: false }, 600);
-    const unmatchedState = await dynState();
-    const loudIn = loud(flat), loudOff = loud(autoOff), loudOn = loud(matched);
-    record('W-DYN-MATCH', 'MATCH: with bass +14 dB the output is as loud as the untouched tab within 1 dB (K-weighted, ITU-R BS.1770) where it was 3 dB or more louder without it; the trim is reported; off restores the level',
-      !!(matched && unmatched) && Math.abs(loudOn - loudIn) <= 1 && loudOff - loudIn >= 3 && matchState?.eff?.match === true && matchState.matchWet === 1 && matchState.meters?.match <= -3
-        && unmatchedState?.matchDry === 1 && Math.abs(unmatched.hz60 - autoOff.hz60) <= 0.3 ? 'PASS' : 'FAIL',
-      { kWeightsDb: { hz60: +kW(60).toFixed(2), hz1k: +kW(1000).toFixed(2), hz8k: +kW(8000).toFixed(2) }, loudness: { untouched: +loudIn.toFixed(2), bass14NoMatch: +loudOff.toFixed(2), bass14Match: +loudOn.toFixed(2) },
-        trimReported: matchState?.meters?.match, matched, unmatched, autoOff }, 'objective-audio');
+    if (want('W-DYN-MATCH')) {
+      const rate = fullState?.rate || (await dynState())?.rate || 48000;
+      const rbj = (type, f0, Q, fs, gainDb = 0) => {
+        const w0 = 2 * Math.PI * f0 / fs, cosw = Math.cos(w0), sinw = Math.sin(w0), alpha = sinw / (2 * Q);
+        let b0, b1, b2, a0, a1, a2;
+        if (type === 'highpass') { b0 = (1 + cosw) / 2; b1 = -(1 + cosw); b2 = (1 + cosw) / 2; a0 = 1 + alpha; a1 = -2 * cosw; a2 = 1 - alpha; }
+        else { const A = Math.pow(10, gainDb / 40), sA = 2 * Math.sqrt(A) * alpha; b0 = A * ((A + 1) + (A - 1) * cosw + sA); b1 = -2 * A * ((A - 1) + (A + 1) * cosw); b2 = A * ((A + 1) + (A - 1) * cosw - sA); a0 = (A + 1) - (A - 1) * cosw + sA; a1 = 2 * ((A - 1) - (A + 1) * cosw); a2 = (A + 1) - (A - 1) * cosw - sA; }
+        return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+      };
+      const magDb = (c, f, fs) => { const w = 2 * Math.PI * f / fs; const nr = c.b0 + c.b1 * Math.cos(w) + c.b2 * Math.cos(2 * w), ni = -(c.b1 * Math.sin(w) + c.b2 * Math.sin(2 * w)); const dr = 1 + c.a1 * Math.cos(w) + c.a2 * Math.cos(2 * w), di = -(c.a1 * Math.sin(w) + c.a2 * Math.sin(2 * w)); return 10 * Math.log10((nr * nr + ni * ni) / (dr * dr + di * di)); };
+      const kShelf = rbj('highshelf', 1681.974450955533, 0.7071752369554196, rate, 3.999843853973347), kHpf = rbj('highpass', 38.13547087602444, 0.5003270373238773, rate);
+      const kW = (f) => magDb(kShelf, f, rate) + magDb(kHpf, f, rate);
+      const loud = (m) => 10 * Math.log10([[60, m.hz60], [1000, m.hz1k], [8000, m.hz8k]].reduce((acc, [f, lvl]) => acc + Math.pow(10, (lvl + kW(f)) / 10), 0));
+      await setDyn({ ...DEFAULT_DYN, match: true });
+      const matched = await scenario({ ...heavy1, autoBalance: false }, 4000);
+      const matchState = await dynState();
+      await setDyn(DEFAULT_DYN);
+      const unmatched = await scenario({ ...heavy1, autoBalance: false }, 600);
+      const unmatchedState = await dynState();
+      const loudIn = loud(flat), loudOff = loud(autoOff), loudOn = loud(matched);
+      record('W-DYN-MATCH', 'MATCH: with bass +14 dB the output is as loud as the untouched tab within 1 dB (K-weighted, ITU-R BS.1770) where it was 3 dB or more louder without it; the trim is reported; off restores the level',
+        !!(matched && unmatched) && Math.abs(loudOn - loudIn) <= 1 && loudOff - loudIn >= 3 && matchState?.eff?.match === true && matchState.matchWet === 1 && matchState.meters?.match <= -3
+          && unmatchedState?.matchDry === 1 && Math.abs(unmatched.hz60 - autoOff.hz60) <= 0.3 ? 'PASS' : 'FAIL',
+        { kWeightsDb: { hz60: +kW(60).toFixed(2), hz1k: +kW(1000).toFixed(2), hz8k: +kW(8000).toFixed(2) }, loudness: { untouched: +loudIn.toFixed(2), bass14NoMatch: +loudOff.toFixed(2), bass14Match: +loudOn.toFixed(2) },
+          trimReported: matchState?.meters?.match, matched, unmatched, autoOff }, 'objective-audio');
+    }
 
     // W-DYN-LIMITER-LOOKAHEAD: at the worst-case settings the look-ahead limiter holds the output at or under 0.93 (its
     // ceiling) so the output ceiling has nothing to bend; the fast limiter (original) reproduces the 1.4.0 peak afterwards.
     const hotP = { ...BASE, bass: 14, mid: 6, high: 6, gain: 2.5, autoBalance: false };
-    await setDyn({ ...DEFAULT_DYN, limiter: 'lookahead' });
-    const la = await scenario(hotP, 1000);
-    const laState = await dynState();
-    await setDyn(DEFAULT_DYN);
-    const fastAgain = await scenario(hotP, 800);
-    const fastState = await dynState();
-    record('W-DYN-LIMITER-LOOKAHEAD', 'LIM "Look-ahead": worst-case settings never exceed 0.93 (−0.63 dBFS) at the output, the ceiling bends nothing (meter 0) while the limiter meter shows work; "Fast" restores the 1.4.0 peak',
-      !!(la && fastAgain) && la.peak <= 0.931 && la.peak >= 0.85 && laState?.eff?.limiter === 'lookahead' && laState.la === 1 && laState.fast === 0 && laState.meters?.ceiling === 0 && laState.meters?.limiter >= 0.5
-        && Math.abs(fastAgain.peak - hot.peak) <= 0.004 && fastState?.fast === 1 && fastState.meters?.limiter >= 0.5 ? 'PASS' : 'FAIL',
-      { lookahead: la, fastAgain, hot140: hot, laState, fastState, distortion: { lookahead: { hz180: la?.hz180, hz2k: la?.hz2k, hz3k: la?.hz3k }, fast: { hz180: hot.hz180, hz2k: hot.hz2k, hz3k: hot.hz3k } } }, 'objective-audio');
+    if (want('W-DYN-LIMITER-LOOKAHEAD')) {
+      await setDyn({ ...DEFAULT_DYN, limiter: 'lookahead' });
+      const la = await scenario(hotP, 1000);
+      const laState = await dynState();
+      await setDyn(DEFAULT_DYN);
+      const fastAgain = await scenario(hotP, 800);
+      const fastState = await dynState();
+      record('W-DYN-LIMITER-LOOKAHEAD', 'LIM "Look-ahead": worst-case settings never exceed 0.93 (−0.63 dBFS) at the output, the ceiling bends nothing (meter 0) while the limiter meter shows work; "Fast" restores the 1.4.0 peak',
+        !!(la && fastAgain) && la.peak <= 0.931 && la.peak >= 0.85 && laState?.eff?.limiter === 'lookahead' && laState.la === 1 && laState.fast === 0 && laState.meters?.ceiling === 0 && laState.meters?.limiter >= 0.5
+          && Math.abs(fastAgain.peak - hot.peak) <= 0.004 && fastState?.fast === 1 && fastState.meters?.limiter >= 0.5 ? 'PASS' : 'FAIL',
+        { lookahead: la, fastAgain, hot140: hot, laState, fastState, distortion: { lookahead: { hz180: la?.hz180, hz2k: la?.hz2k, hz3k: la?.hz3k }, fast: { hz180: hot.hz180, hz2k: hot.hz2k, hz3k: hot.hz3k } } }, 'objective-audio');
+    }
 
     // W-DYN-CEILING-WARM: the warm ceiling is still a hard guarantee (never above 0.966), is transparent at a quiet level,
     // and adds harmonic colour at the worst-case level (a distortion product rises by 6 dB or more); clean restores 1.4.0.
-    await setDyn({ ...DEFAULT_DYN, ceiling: 'warm' });
-    const warmFlat = await scenario({ ...BASE, bass: 0, gain: 1, autoBalance: false }, 600);
-    const warm = await scenario(hotP, 900);
-    const warmState = await dynState();
-    await setDyn(DEFAULT_DYN);
-    const cleanAgain = await scenario(hotP, 800);
-    const cleanState = await dynState();
-    const colour = Math.max(warm.hz180 - hot.hz180, warm.hz2k - hot.hz2k, warm.hz3k - hot.hz3k);
-    record('W-DYN-CEILING-WARM', 'CEIL "Warm": never above 0.966 at the worst case, within 0.15 dB of clean at the quiet level, adds 6 dB or more of harmonic colour at the worst case; the ceiling meter reports the bend; "Clean" restores the 1.4.0 output',
-      !!(warm && warmFlat && cleanAgain) && warm.peak <= 0.966 && Math.abs(warmFlat.hz1k - flat.hz1k) <= 0.15 && Math.abs(warmFlat.peak - flat.peak) <= 0.003 && colour >= 6
-        && warmState?.eff?.ceiling === 'warm' && warmState.warm === 1 && warmState.clean === 0 && warmState.meters?.ceiling >= 1
-        && Math.abs(cleanAgain.peak - hot.peak) <= 0.004 && Math.abs(cleanAgain.hz1k - hot.hz1k) <= 0.3 && cleanState?.clean === 1 ? 'PASS' : 'FAIL',
-      { warmFlat, flat, warm, hot140: hot, cleanAgain, colourDb: +colour.toFixed(1), warmState, cleanState }, 'objective-audio');
+    if (want('W-DYN-CEILING-WARM')) {
+      await setDyn({ ...DEFAULT_DYN, ceiling: 'warm' });
+      const warmFlat = await scenario({ ...BASE, bass: 0, gain: 1, autoBalance: false }, 600);
+      const warm = await scenario(hotP, 900);
+      const warmState = await dynState();
+      await setDyn(DEFAULT_DYN);
+      const cleanAgain = await scenario(hotP, 800);
+      const cleanState = await dynState();
+      const colour = Math.max(warm.hz180 - hot.hz180, warm.hz2k - hot.hz2k, warm.hz3k - hot.hz3k);
+      record('W-DYN-CEILING-WARM', 'CEIL "Warm": never above 0.966 at the worst case, within 0.15 dB of clean at the quiet level, adds 6 dB or more of harmonic colour at the worst case; the ceiling meter reports the bend; "Clean" restores the 1.4.0 output',
+        !!(warm && warmFlat && cleanAgain) && warm.peak <= 0.966 && Math.abs(warmFlat.hz1k - flat.hz1k) <= 0.15 && Math.abs(warmFlat.peak - flat.peak) <= 0.003 && colour >= 6
+          && warmState?.eff?.ceiling === 'warm' && warmState.warm === 1 && warmState.clean === 0 && warmState.meters?.ceiling >= 1
+          && Math.abs(cleanAgain.peak - hot.peak) <= 0.004 && Math.abs(cleanAgain.hz1k - hot.hz1k) <= 0.3 && cleanState?.clean === 1 ? 'PASS' : 'FAIL',
+        { warmFlat, flat, warm, hot140: hot, cleanAgain, colourDb: +colour.toFixed(1), warmState, cleanState }, 'objective-audio');
+    }
 
     // ---- W-AUDIO-EXTREME (1.5.9, E-03): the doubled-again ends. Bass +56 really lifts 60 Hz beyond +28, Mid/High reach
     // ±24 dB, and at the worst case (bass +56, mid/high +24, 250 %) every combination of the switches stays finite and
     // under the sample ceiling. The defaults are not changed here; W-DYN-BASELINE above still holds the 1.4.0 sound. ----
-    const quiet = { ...BASE, gain: 0.5, autoBalance: false };
-    const b28 = await scenario({ ...quiet, bass: 28 });
-    const b56 = await scenario({ ...quiet, bass: 56 });
-    const ends = await scenario({ ...quiet, bass: 0, mid: 24, high: 24 });
-    const cuts = await scenario({ ...quiet, bass: 0, mid: -24, high: -24 });
-    const flatQ = await scenario({ ...quiet, bass: 0 });
-    const extremeP = { ...BASE, bass: 56, mid: 24, high: 24, gain: 2.5 };
-    const combos = [];
-    for (const limiter of ['fast', 'lookahead']) for (const ceiling of ['clean', 'warm']) {
-      combos.push({ autoBalance: false, dyn: { ...DEFAULT_DYN, limiter, ceiling } });
-      for (const leveler of ['full', 'slow', 'bass']) combos.push({ autoBalance: true, dyn: { ...DEFAULT_DYN, leveler, limiter, ceiling } });
+    if (want('W-AUDIO-EXTREME')) {
+      const quiet = { ...BASE, gain: 0.5, autoBalance: false };
+      const b28 = await scenario({ ...quiet, bass: 28 });
+      const b56 = await scenario({ ...quiet, bass: 56 });
+      const ends = await scenario({ ...quiet, bass: 0, mid: 24, high: 24 });
+      const cuts = await scenario({ ...quiet, bass: 0, mid: -24, high: -24 });
+      const flatQ = await scenario({ ...quiet, bass: 0 });
+      const extremeP = { ...BASE, bass: 56, mid: 24, high: 24, gain: 2.5 };
+      const combos = [];
+      for (const limiter of ['fast', 'lookahead']) for (const ceiling of ['clean', 'warm']) {
+        combos.push({ autoBalance: false, dyn: { ...DEFAULT_DYN, limiter, ceiling } });
+        for (const leveler of ['full', 'slow', 'bass']) combos.push({ autoBalance: true, dyn: { ...DEFAULT_DYN, leveler, limiter, ceiling } });
+      }
+      combos.push({ autoBalance: true, dyn: { ...DEFAULT_DYN, match: true } });
+      const extreme = [];
+      for (const c of combos) {
+        await setDyn(c.dyn);
+        const r = await scenario({ ...extremeP, autoBalance: c.autoBalance }, 800);
+        extreme.push({ ...c, peak: r?.peak, hz60: r?.hz60, hz1k: r?.hz1k, ok: !!r && [r.peak, r.hz60, r.hz1k, r.hz8k].every(Number.isFinite) && r.peak <= 0.967 });
+      }
+      await setDyn(DEFAULT_DYN);
+      // The screen at the worst case with AUTO on: a bar's aria-valuenow stays inside its declared 0..12 while the figure and
+      // the screen-reader text carry the true reading, which can be larger.
+      await setParams({ ...extremeP, autoBalance: true });
+      await sleep(1400);
+      const extremeMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => {
+        const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`);
+        return { k, now: +bar.getAttribute('aria-valuenow'), max: +bar.getAttribute('aria-valuemax'), text: bar.getAttribute('aria-valuetext'), shown: val.textContent };
+      }));
+      const lift = b28 && b56 ? +(b56.hz60 - b28.hz60).toFixed(1) : null;
+      record('W-AUDIO-EXTREME', 'Doubled-again ranges (1.5.9): bass +56 lifts 60 Hz beyond +28; mid and high +24 lift 1 kHz and 8 kHz by 18 dB or more and −24 cuts them by 18 dB or more; at bass +56, mid/high +24, 250 % all 17 switch combinations stay finite and at or under 0.967; meter aria-valuenow stays within 0..12 and the screen-reader text matches the figure',
+        lift !== null && lift > 0 && ends && cuts && flatQ
+          && ends.hz1k - flatQ.hz1k >= 18 && ends.hz8k - flatQ.hz8k >= 18 && flatQ.hz1k - cuts.hz1k >= 18 && flatQ.hz8k - cuts.hz8k >= 18
+          && extreme.length === 17 && extreme.every((e) => e.ok)
+          && extremeMeters.every((m) => m.now >= 0 && m.now <= m.max && m.max === 12 && m.text === m.shown) ? 'PASS' : 'FAIL',
+        { b28, b56, liftBeyond28: lift, flatQ, ends, cuts, extreme, extremeMeters }, 'objective-audio');
     }
-    combos.push({ autoBalance: true, dyn: { ...DEFAULT_DYN, match: true } });
-    const extreme = [];
-    for (const c of combos) {
-      await setDyn(c.dyn);
-      const r = await scenario({ ...extremeP, autoBalance: c.autoBalance }, 800);
-      extreme.push({ ...c, peak: r?.peak, hz60: r?.hz60, hz1k: r?.hz1k, ok: !!r && [r.peak, r.hz60, r.hz1k, r.hz8k].every(Number.isFinite) && r.peak <= 0.967 });
-    }
-    await setDyn(DEFAULT_DYN);
-    // The screen at the worst case with AUTO on: a bar's aria-valuenow stays inside its declared 0..12 while the figure and
-    // the screen-reader text carry the true reading, which can be larger.
-    await setParams({ ...extremeP, autoBalance: true });
-    await sleep(1400);
-    const extremeMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => {
-      const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`);
-      return { k, now: +bar.getAttribute('aria-valuenow'), max: +bar.getAttribute('aria-valuemax'), text: bar.getAttribute('aria-valuetext'), shown: val.textContent };
-    }));
-    const lift = b28 && b56 ? +(b56.hz60 - b28.hz60).toFixed(1) : null;
-    record('W-AUDIO-EXTREME', 'Doubled-again ranges (1.5.9): bass +56 lifts 60 Hz beyond +28; mid and high +24 lift 1 kHz and 8 kHz by 18 dB or more and −24 cuts them by 18 dB or more; at bass +56, mid/high +24, 250 % all 17 switch combinations stay finite and at or under 0.967; meter aria-valuenow stays within 0..12 and the screen-reader text matches the figure',
-      lift !== null && lift > 0 && ends && cuts && flatQ
-        && ends.hz1k - flatQ.hz1k >= 18 && ends.hz8k - flatQ.hz8k >= 18 && flatQ.hz1k - cuts.hz1k >= 18 && flatQ.hz8k - cuts.hz8k >= 18
-        && extreme.length === 17 && extreme.every((e) => e.ok)
-        && extremeMeters.every((m) => m.now >= 0 && m.now <= m.max && m.max === 12 && m.text === m.shown) ? 'PASS' : 'FAIL',
-      { b28, b56, liftBeyond28: lift, flatQ, ends, cuts, extreme, extremeMeters }, 'objective-audio');
 
     // W-DYN-METERS-UI: the screen's bars and figures follow the engine while the EQ works (AUTO on, worst case: the leveler,
     // the limiter and the ceiling all show work), the match reads 0.0 dB while off, and a menu change and the MATCH tag persist.
-    await setParams({ ...hotP, autoBalance: true });
-    await sleep(1200);
-    const metersUi = await popup.evaluate(() => {
-      const read = (k) => { const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`); return { text: val.textContent, idle: val.classList.contains('idle'), now: +bar.getAttribute('aria-valuenow'), width: bar.firstElementChild.getBoundingClientRect().width, cls: bar.className }; };
-      return { comp: read('comp'), match: read('match'), limiter: read('limiter'), ceiling: read('ceiling') };
-    });
-    await showSurface(popup); // the harness's direct writes came from another screen
-    await popup.selectOption('#mode-leveler', 'bass');
-    await popup.click('.band-tag[data-band="match"]');
-    await sleep(500);
-    const storedDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
-    const engineDyn = await dynState();
-    const popupD = adopt(await openPopup());
-    const reopenedDyn = await popupD.evaluate(() => ({ leveler: document.getElementById('mode-leveler').value, matchPressed: document.querySelector('.band-tag[data-band="match"]').getAttribute('aria-pressed'), rowOff: document.querySelector('.eq-row[data-band="match"]').classList.contains('is-off') }));
-    await popupD.close();
-    await popup.selectOption('#mode-leveler', 'full');
-    await popup.click('.band-tag[data-band="match"]');
-    await sleep(400);
-    const restoredDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
-    const dbOf = (t) => parseFloat(String(t).replace('−', '-'));
-    record('W-DYN-METERS-UI', 'Meters on the screen: with AUTO on at the worst case the leveler, limiter and ceiling bars and figures show work and the match reads 0.0 dB while off; the Leveler menu and the MATCH tag persist to storage, reach the engine and show again on reopening; defaults restored',
-      metersUi.comp.now >= 0.5 && dbOf(metersUi.comp.text) <= -0.5 && metersUi.comp.width > 0 && metersUi.limiter.now >= 0.5 && metersUi.ceiling.now >= 0.1 && !metersUi.comp.idle
-        && metersUi.match.text === '0.0 dB' && storedDyn?.leveler === 'bass' && storedDyn.match === true && engineDyn?.eff?.leveler === 'bass' && engineDyn.eff.match === true
-        && reopenedDyn.leveler === 'bass' && reopenedDyn.matchPressed === 'true' && !reopenedDyn.rowOff && restoredDyn?.leveler === 'full' && restoredDyn.match === false ? 'PASS' : 'FAIL',
-      { metersUi, storedDyn, engineEff: engineDyn?.eff, reopenedDyn, restoredDyn }, 'installed-browser');
-    await shot(popup, 'popup-meters.png');
-    await setDyn(DEFAULT_DYN);
+    if (want('W-DYN-METERS-UI')) {
+      await setParams({ ...hotP, autoBalance: true });
+      await sleep(1200);
+      const metersUi = await popup.evaluate(() => {
+        const read = (k) => { const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`); return { text: val.textContent, idle: val.classList.contains('idle'), now: +bar.getAttribute('aria-valuenow'), width: bar.firstElementChild.getBoundingClientRect().width, cls: bar.className }; };
+        return { comp: read('comp'), match: read('match'), limiter: read('limiter'), ceiling: read('ceiling') };
+      });
+      await showSurface(popup); // the harness's direct writes came from another screen
+      await popup.selectOption('#mode-leveler', 'bass');
+      await popup.click('.band-tag[data-band="match"]');
+      await sleep(500);
+      const storedDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
+      const engineDyn = await dynState();
+      const popupD = adopt(await openPopup());
+      const reopenedDyn = await popupD.evaluate(() => ({ leveler: document.getElementById('mode-leveler').value, matchPressed: document.querySelector('.band-tag[data-band="match"]').getAttribute('aria-pressed'), rowOff: document.querySelector('.eq-row[data-band="match"]').classList.contains('is-off') }));
+      await popupD.close();
+      await popup.selectOption('#mode-leveler', 'full');
+      await popup.click('.band-tag[data-band="match"]');
+      await sleep(400);
+      const restoredDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
+      const dbOf = (t) => parseFloat(String(t).replace('−', '-'));
+      record('W-DYN-METERS-UI', 'Meters on the screen: with AUTO on at the worst case the leveler, limiter and ceiling bars and figures show work and the match reads 0.0 dB while off; the Leveler menu and the MATCH tag persist to storage, reach the engine and show again on reopening; defaults restored',
+        metersUi.comp.now >= 0.5 && dbOf(metersUi.comp.text) <= -0.5 && metersUi.comp.width > 0 && metersUi.limiter.now >= 0.5 && metersUi.ceiling.now >= 0.1 && !metersUi.comp.idle
+          && metersUi.match.text === '0.0 dB' && storedDyn?.leveler === 'bass' && storedDyn.match === true && engineDyn?.eff?.leveler === 'bass' && engineDyn.eff.match === true
+          && reopenedDyn.leveler === 'bass' && reopenedDyn.matchPressed === 'true' && !reopenedDyn.rowOff && restoredDyn?.leveler === 'full' && restoredDyn.match === false ? 'PASS' : 'FAIL',
+        { metersUi, storedDyn, engineEff: engineDyn?.eff, reopenedDyn, restoredDyn }, 'installed-browser');
+      await shot(popup, 'popup-meters.png');
+      await setDyn(DEFAULT_DYN);
+    }
 
     // ---- W-PRESET-SWITCHES (1.5.8, R-28): a saved preset brings its switches back; a legacy one does not ----
+    if (want('W-PRESET-SWITCHES')) {
     const switchSnap = await popup.evaluate(() => new Promise((resolve) => {
       chrome.storage.local.get(['presets', 'currentPreset', 'currentParams', 'dynamics'], (local) => {
         chrome.storage.session.get('presetSwitchBaseline', (session) => {
@@ -1294,9 +1367,11 @@ try {
     }
     record('W-PRESET-SWITCHES', 'A custom preset stores Bass only / MATCH on / Look-ahead / Warm and brings them back on pick and Reset; a legacy preset and a factory preset leave the switches alone; the label matches; popup, side panel and window agree; the response curve matches the picked preset; a side panel left open refreshes on focus; a stale Update and a stale switch change are refused, write nothing, and refresh that panel; pick/Reset/Delete lock all edit controls until confirmation; each edit sends only its changed field; the header stays on one row',
       switchOk ? 'PASS' : 'FAIL', switchDetail, 'installed-browser');
+    }
 
     // ---- W-PRESET-STEP (R-31): two buttons share the dropdown's confirmed pick path.
     // Additive check only: restore the synthetic preset state before the existing checks continue.
+    if (want('W-PRESET-STEP')) {
     const stepSaved = await sendFrom(popup, { type: 'READ_PRESET_STATE' });
     const stepDetail = { surfaces: [], layouts: [], screenshots: [] };
     let stepOk = false;
@@ -1478,10 +1553,12 @@ try {
     }
     record('W-PRESET-STEP', 'Previous/Next follow dropdown order and wrap both ends; confirmed storage, engine, UI and saved switches agree; buttons lock in flight; unchanged popup height and unclipped 300–480 px panel layouts',
       stepOk ? 'PASS' : 'FAIL', stepDetail);
+    }
 
     // ---- W-EQ-CUT (R-29): the shipped display reads the existing synthetic spectra.
     // No new audio source, output path, browser or profile; keep the harness's silent flags.
     // Keep these extra steps after the timed audio checks so fixture loop seams do not move into their measurements.
+    if (want('W-EQ-CUT')) {
     await media.evaluate(() => {
       const a = document.getElementById('a');
       a.src = '/tone.wav?cuts';
@@ -1631,126 +1708,155 @@ try {
     await setParams(cutSaved.currentParams);
     await setDyn(cutSaved.dynamics);
     await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+    }
 
     // ---- W-CAPTURE-STOP ----
-    const stopRes = await sendFrom(popup, { type: 'STOP_CAPTURE' });
-    await sleep(500);
-    const afterStop = await evalOffscreen(`({ isCapturing, ctx: audioCtx ? audioCtx.state : null, stream: !!currentStream })`);
-    const state = await sendFrom(popup, { type: 'GET_STATE' });
-    await sleep(1300); // the screen's 1 s poll notices the stop and idles its meters
-    const idleMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => document.getElementById(`val-${k}`).textContent));
-    record('W-CAPTURE-STOP', 'Stop releases stream + AudioContext; state reports OFF; the meters read idle',
-      stopRes?.success && afterStop.value?.isCapturing === false && !afterStop.value?.stream && state.isCapturing === false && idleMeters.every((t) => t === 'idle') ? 'PASS' : 'FAIL',
-      { stopRes, afterStop, stateIsCapturing: state.isCapturing, idleMeters });
+    if (want('W-CAPTURE-STOP')) {
+      const stopRes = await sendFrom(popup, { type: 'STOP_CAPTURE' });
+      await sleep(500);
+      const afterStop = await evalOffscreen(`({ isCapturing, ctx: audioCtx ? audioCtx.state : null, stream: !!currentStream })`);
+      const state = await sendFrom(popup, { type: 'GET_STATE' });
+      await sleep(1300); // the screen's 1 s poll notices the stop and idles its meters
+      const idleMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => document.getElementById(`val-${k}`).textContent));
+      record('W-CAPTURE-STOP', 'Stop releases stream + AudioContext; state reports OFF; the meters read idle',
+        stopRes?.success && afterStop.value?.isCapturing === false && !afterStop.value?.stream && state.isCapturing === false && idleMeters.every((t) => t === 'idle') ? 'PASS' : 'FAIL',
+        { stopRes, afterStop, stateIsCapturing: state.isCapturing, idleMeters });
+    }
 
     // ---- W-CAPTURE-RESTART ----
-    const re = await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
-    await sleep(500);
-    const reGraph = await evalOffscreen(`({ isCapturing, ctx: audioCtx && audioCtx.state })`);
-    record('W-CAPTURE-RESTART', 'EQ can be re-attached after stop', re?.success && reGraph.value?.isCapturing ? 'PASS' : 'FAIL', { re, reGraph });
+    if (want('W-CAPTURE-RESTART')) {
+      if (!want('W-CAPTURE-STOP')) { await sendFrom(popup, { type: 'STOP_CAPTURE' }); await sleep(400); }
+      const re = await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+      await sleep(500);
+      const reGraph = await evalOffscreen(`({ isCapturing, ctx: audioCtx && audioCtx.state })`);
+      record('W-CAPTURE-RESTART', 'EQ can be re-attached after stop', re?.success && reGraph.value?.isCapturing ? 'PASS' : 'FAIL', { re, reGraph });
+    }
 
     // ---- W-EQ-AFTER-ICON (1.5.4): Chrome refuses the EQ from the side panel (no permission for the tab after a
     // reload or restart); the panel says to click the icon, and that click turns the EQ on. Chrome's refusal is
     // simulated (this test browser is allow-listed); the click is the worker's own click handler. ----
-    await sendFrom(popup, { type: 'STOP_CAPTURE' });
-    await sleep(400);
-    const stubbed = await sw.evaluate(() => {
-      self.__realGetMediaStreamId = chrome.tabCapture.getMediaStreamId;
-      const refuse = async () => { throw new Error('Extension has not been invoked for the current page (see activeTab permission). Chrome pages cannot be captured.'); };
-      try { chrome.tabCapture.getMediaStreamId = refuse; } catch (_) {}
-      if (chrome.tabCapture.getMediaStreamId !== refuse) { try { Object.defineProperty(chrome.tabCapture, 'getMediaStreamId', { value: refuse, configurable: true, writable: true }); } catch (_) {} }
-      return chrome.tabCapture.getMediaStreamId === refuse;
-    });
-    const panelEq = await context.newPage();
-    await panelEq.goto(`chrome-extension://${EXT_ID}/popup.html?panel=1`);
-    await sleep(800);
-    // Stay open off: the icon opens the popup, so nothing is queued and the popup's advice is given.
-    const refusedOff = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
-    const pendingWhenOff = await sw.evaluate(() => pendingEq);
-    await sw.evaluate(() => chrome.storage.local.set({ stayOpen: true })); // the flag only; the icon behaviour is W-STAY-OPEN's
-    const refused = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
-    const pendingAfterRefusal = await sw.evaluate(() => pendingEq);
-    // A stop by any route (here the worker's own stop, as Alt+E uses) settles the request: a later click starts nothing.
-    await sw.evaluate(() => stopAudioCapture());
-    const clearedByStop = await sw.evaluate(() => pendingEq === null);
-    const refusedAgain = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
-    await sw.evaluate(() => {
-      try { chrome.tabCapture.getMediaStreamId = self.__realGetMediaStreamId; } catch (_) {}
-      if (chrome.tabCapture.getMediaStreamId !== self.__realGetMediaStreamId) Object.defineProperty(chrome.tabCapture, 'getMediaStreamId', { value: self.__realGetMediaStreamId, configurable: true, writable: true });
-    });
-    const tidalTabId = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u + '*' }))[0]?.id, TIDAL_URL.split('?')[0]);
-    const windowId = await sw.evaluate(async (id) => (await chrome.tabs.get(id)).windowId, mediaTabId);
-    const clickOther = await sw.evaluate(async ({ id, w }) => onActionClicked({ id, windowId: w }), { id: tidalTabId, w: windowId });
-    const stillPending = await sw.evaluate(() => !!pendingEq);
-    const clickRight = await sw.evaluate(async ({ id, w }) => onActionClicked({ id, windowId: w }), { id: mediaTabId, w: windowId });
-    await sleep(600);
-    const eqState = await sendFrom(popup, { type: 'GET_STATE' });
-    const eqCaptured = await sw.evaluate(() => capturedTabId);
-    await sw.evaluate(() => chrome.storage.local.set({ stayOpen: false }));
-    await panelEq.close();
-    // Outside a real click Chrome refuses to open the panel, so the handler fell back to the Stay-open window: close it.
-    await sleep(800);
-    for (const pg of context.pages()) if (pg.url().includes('undocked=true')) await pg.close();
-    await sleep(300);
-    record('W-EQ-AFTER-ICON', 'EQ refused from the side panel for lack of Chrome\'s permission: with Stay open on, the message says to click the icon, a stop by any route settles it, a click on another tab does nothing, and the click on that tab turns the EQ on; with Stay open off, the popup\'s advice and nothing queued',
-      stubbed && refusedOff?.success === false && /then turn Audio EQ on/.test(refusedOff?.error || '') && pendingWhenOff === null
-        && refused?.success === false && /Click the icon now/.test(refused?.error || '') && pendingAfterRefusal?.tabId === mediaTabId && clearedByStop && refusedAgain?.success === false
-        && clickOther === false && stillPending && clickRight === true && eqState.isCapturing === true && eqCaptured === mediaTabId ? 'PASS' : 'FAIL',
-      { stubbed, refusedOff: refusedOff?.error, pendingWhenOff, refused, pendingAfterRefusal, clearedByStop, clickOther, stillPending, clickRight, isCapturing: eqState.isCapturing, eqCaptured, mediaTabId });
+    if (want('W-EQ-AFTER-ICON')) {
+      await sendFrom(popup, { type: 'STOP_CAPTURE' });
+      await sleep(400);
+      const stubbed = await sw.evaluate(() => {
+        self.__realGetMediaStreamId = chrome.tabCapture.getMediaStreamId;
+        const refuse = async () => { throw new Error('Extension has not been invoked for the current page (see activeTab permission). Chrome pages cannot be captured.'); };
+        try { chrome.tabCapture.getMediaStreamId = refuse; } catch (_) {}
+        if (chrome.tabCapture.getMediaStreamId !== refuse) { try { Object.defineProperty(chrome.tabCapture, 'getMediaStreamId', { value: refuse, configurable: true, writable: true }); } catch (_) {} }
+        return chrome.tabCapture.getMediaStreamId === refuse;
+      });
+      const panelEq = await context.newPage();
+      await panelEq.goto(`chrome-extension://${EXT_ID}/popup.html?panel=1`);
+      await sleep(800);
+      // Stay open off: the icon opens the popup, so nothing is queued and the popup's advice is given.
+      const refusedOff = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+      const pendingWhenOff = await sw.evaluate(() => pendingEq);
+      await sw.evaluate(() => chrome.storage.local.set({ stayOpen: true })); // the flag only; the icon behaviour is W-STAY-OPEN's
+      const refused = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+      const pendingAfterRefusal = await sw.evaluate(() => pendingEq);
+      // A stop by any route (here the worker's own stop, as Alt+E uses) settles the request: a later click starts nothing.
+      await sw.evaluate(() => stopAudioCapture());
+      const clearedByStop = await sw.evaluate(() => pendingEq === null);
+      const refusedAgain = await sendFrom(panelEq, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+      await sw.evaluate(() => {
+        try { chrome.tabCapture.getMediaStreamId = self.__realGetMediaStreamId; } catch (_) {}
+        if (chrome.tabCapture.getMediaStreamId !== self.__realGetMediaStreamId) Object.defineProperty(chrome.tabCapture, 'getMediaStreamId', { value: self.__realGetMediaStreamId, configurable: true, writable: true });
+      });
+      const tidalTabId = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u + '*' }))[0]?.id, TIDAL_URL.split('?')[0]);
+      const windowId = await sw.evaluate(async (id) => (await chrome.tabs.get(id)).windowId, mediaTabId);
+      const clickOther = await sw.evaluate(async ({ id, w }) => onActionClicked({ id, windowId: w }), { id: tidalTabId, w: windowId });
+      const stillPending = await sw.evaluate(() => !!pendingEq);
+      const clickRight = await sw.evaluate(async ({ id, w }) => onActionClicked({ id, windowId: w }), { id: mediaTabId, w: windowId });
+      await sleep(600);
+      const eqState = await sendFrom(popup, { type: 'GET_STATE' });
+      const eqCaptured = await sw.evaluate(() => capturedTabId);
+      await sw.evaluate(() => chrome.storage.local.set({ stayOpen: false }));
+      await panelEq.close();
+      // Outside a real click Chrome refuses to open the panel, so the handler fell back to the Stay-open window: close it.
+      await sleep(800);
+      for (const pg of context.pages()) if (pg.url().includes('undocked=true')) await pg.close();
+      await sleep(300);
+      record('W-EQ-AFTER-ICON', 'EQ refused from the side panel for lack of Chrome\'s permission: with Stay open on, the message says to click the icon, a stop by any route settles it, a click on another tab does nothing, and the click on that tab turns the EQ on; with Stay open off, the popup\'s advice and nothing queued',
+        stubbed && refusedOff?.success === false && /then turn Audio EQ on/.test(refusedOff?.error || '') && pendingWhenOff === null
+          && refused?.success === false && /Click the icon now/.test(refused?.error || '') && pendingAfterRefusal?.tabId === mediaTabId && clearedByStop && refusedAgain?.success === false
+          && clickOther === false && stillPending && clickRight === true && eqState.isCapturing === true && eqCaptured === mediaTabId ? 'PASS' : 'FAIL',
+        { stubbed, refusedOff: refusedOff?.error, pendingWhenOff, refused, pendingAfterRefusal, clearedByStop, clickOther, stillPending, clickRight, isCapturing: eqState.isCapturing, eqCaptured, mediaTabId });
+    }
 
     // ---- W-TAB-CLOSE-CLEANUP ----
-    await media.close();
-    await sleep(1200);
-    const afterClose = await evalOffscreen(`({ isCapturing, stream: !!currentStream, ctx: audioCtx ? audioCtx.state : null })`);
-    const stateAfterClose = await sendFrom(popup, { type: 'GET_STATE' });
-    record('W-TAB-CLOSE-CLEANUP', 'Closing the captured tab releases capture and reports OFF',
-      stateAfterClose.isCapturing === false && afterClose.value?.stream !== true ? 'PASS' : 'FAIL', { afterClose, stateIsCapturing: stateAfterClose.isCapturing });
+    if (want('W-TAB-CLOSE-CLEANUP')) {
+      if (!want('W-EQ-AFTER-ICON') && want('W-CAPTURE-STOP') && !want('W-CAPTURE-RESTART')) {
+        await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: mediaTabId });
+        await sleep(500);
+      }
+      await media.close();
+      await sleep(1200);
+      const afterClose = await evalOffscreen(`({ isCapturing, stream: !!currentStream, ctx: audioCtx ? audioCtx.state : null })`);
+      const stateAfterClose = await sendFrom(popup, { type: 'GET_STATE' });
+      record('W-TAB-CLOSE-CLEANUP', 'Closing the captured tab releases capture and reports OFF',
+        stateAfterClose.isCapturing === false && afterClose.value?.stream !== true ? 'PASS' : 'FAIL', { afterClose, stateIsCapturing: stateAfterClose.isCapturing });
+    } else {
+      await sendFrom(popup, { type: 'STOP_CAPTURE' }).catch(() => {});
+      if (!media.isClosed()) await media.close();
+      await sleep(400);
+    }
 
     // ---- W-TAB-CLOSE-AFTER-SW-RESTART: in-memory capturedTabId lost after worker restart ----
-    const media2 = await context.newPage();
-    watchRequests(media2);
-    await media2.goto(MEDIA_URL + '?2');
-    await media2.evaluate(() => document.getElementById('a').play());
-    await sleep(500);
-    const media2Id = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u }))[0]?.id, MEDIA_URL + '?2');
-    const s2 = await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: media2Id });
-    await sleep(400);
-    await sw.evaluate(() => { capturedTabId = null; });
-    await media2.close();
-    await sleep(1200);
-    const after2 = await evalOffscreen(`({ isCapturing, stream: !!currentStream })`);
-    const st2 = await sendFrom(popup, { type: 'GET_STATE' });
-    record('W-TAB-CLOSE-AFTER-SW-RESTART', 'Tab close after worker restart still cleans up capture',
-      s2?.success && st2.isCapturing === false && after2.value?.stream !== true ? 'PASS' : 'FAIL', { s2, after2, stateIsCapturing: st2.isCapturing });
-  } else {
-    record('W-PRESET-STEP', 'Preset stepping requires the synthetic capture engine', 'BLOCKED', startRes);
-    for (const id of ['W-EQ-CUT', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER', 'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH', 'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-DYN-METERS-UI', 'W-PRESET-SWITCHES', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART']) {
-      record(id, 'depends on W-CAPTURE-START', 'BLOCKED', null);
+    if (want('W-TAB-CLOSE-AFTER-SW-RESTART')) {
+      const media2 = await context.newPage();
+      watchRequests(media2);
+      await media2.goto(MEDIA_URL + '?2');
+      await media2.evaluate(() => document.getElementById('a').play());
+      await sleep(500);
+      const media2Id = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u }))[0]?.id, MEDIA_URL + '?2');
+      const s2 = await sendFrom(popup, { type: 'START_CAPTURE_FOR_TAB', tabId: media2Id });
+      await sleep(400);
+      await sw.evaluate(() => { capturedTabId = null; });
+      await media2.close();
+      await sleep(1200);
+      const after2 = await evalOffscreen(`({ isCapturing, stream: !!currentStream })`);
+      const st2 = await sendFrom(popup, { type: 'GET_STATE' });
+      record('W-TAB-CLOSE-AFTER-SW-RESTART', 'Tab close after worker restart still cleans up capture',
+        s2?.success && st2.isCapturing === false && after2.value?.stream !== true ? 'PASS' : 'FAIL', { s2, after2, stateIsCapturing: st2.isCapturing });
     }
+  } else {
+    if (want('W-PRESET-STEP')) record('W-PRESET-STEP', 'Preset stepping requires the synthetic capture engine', 'BLOCKED', startRes);
+    for (const id of ['W-EQ-CUT', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER', 'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH', 'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-DYN-METERS-UI', 'W-PRESET-SWITCHES', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART']) {
+      if (want(id)) record(id, 'depends on W-CAPTURE-START', 'BLOCKED', null);
+    }
+    if (!media.isClosed()) await media.close();
+  }
   }
 
   // ---- W-STAY-OPEN: a real click on the switch hands the screen to Chrome's side panel and makes the icon open it; off restores the popup ----
-  const popupBefore = await sw.evaluate(() => chrome.action.getPopup({}));
-  const popup3 = adopt(await openPopup());
-  await popup3.click('label.opt'); // the "Stay open" switch
-  await sleep(1500);
-  const popupWhenOn = await sw.evaluate(() => chrome.action.getPopup({}));
-  const stayStored = await sw.evaluate(async () => (await chrome.storage.local.get('stayOpen')).stayOpen);
-  const behaviourOn = await sw.evaluate(async () => (await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick);
-  const panelContexts = await sw.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] })).length);
-  await sendFrom(popup, { type: 'SET_STAY_OPEN', on: false });
-  await sleep(500);
-  const popupWhenOff = await sw.evaluate(() => chrome.action.getPopup({}));
-  const behaviourOff = await sw.evaluate(async () => (await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick);
-  if (!popup3.isClosed()) await popup3.close();
-  record('W-STAY-OPEN', 'Stay open (real click): the toolbar icon switches to the side panel (no popup; opened by the worker, so a click never closes it); off restores the popup',
-    /popup\.html$/.test(popupBefore) && popupWhenOn === '' && stayStored === true && behaviourOn === false && /popup\.html$/.test(popupWhenOff) && behaviourOff === false ? 'PASS' : 'FAIL', // 1.5.4: the worker opens the panel itself (onActionClicked), so Chrome's toggle stays off
-    { popupBefore, popupWhenOn, stayStored, behaviourOn, popupWhenOff, behaviourOff });
-  record('W-SIDE-PANEL-OPEN', 'The side panel document opened from the click', panelContexts > 0 ? 'PASS' : 'NOT RUN',
-    { panelContexts, note: panelContexts > 0 ? '' : 'Headless Chrome has no side panel UI; confirm on a real Chrome window.' });
+  if (want('W-STAY-OPEN', 'W-SIDE-PANEL-OPEN')) {
+    const popupBefore = await sw.evaluate(() => chrome.action.getPopup({}));
+    const popup3 = adopt(await openPopup());
+    await popup3.click('label.opt'); // the "Stay open" switch
+    await sleep(1500);
+    const popupWhenOn = await sw.evaluate(() => chrome.action.getPopup({}));
+    const stayStored = await sw.evaluate(async () => (await chrome.storage.local.get('stayOpen')).stayOpen);
+    const behaviourOn = await sw.evaluate(async () => (await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick);
+    const panelContexts = await sw.evaluate(async () => (await chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] })).length);
+    await sendFrom(popup, { type: 'SET_STAY_OPEN', on: false });
+    await sleep(500);
+    const popupWhenOff = await sw.evaluate(() => chrome.action.getPopup({}));
+    const behaviourOff = await sw.evaluate(async () => (await chrome.sidePanel.getPanelBehavior()).openPanelOnActionClick);
+    if (!popup3.isClosed()) await popup3.close();
+    if (want('W-STAY-OPEN')) {
+      record('W-STAY-OPEN', 'Stay open (real click): the toolbar icon switches to the side panel (no popup; opened by the worker, so a click never closes it); off restores the popup',
+        /popup\.html$/.test(popupBefore) && popupWhenOn === '' && stayStored === true && behaviourOn === false && /popup\.html$/.test(popupWhenOff) && behaviourOff === false ? 'PASS' : 'FAIL', // 1.5.4: the worker opens the panel itself (onActionClicked), so Chrome's toggle stays off
+        { popupBefore, popupWhenOn, stayStored, behaviourOn, popupWhenOff, behaviourOff });
+    }
+    if (want('W-SIDE-PANEL-OPEN')) {
+      record('W-SIDE-PANEL-OPEN', 'The side panel document opened from the click', panelContexts > 0 ? 'PASS' : 'NOT RUN',
+        { panelContexts, note: panelContexts > 0 ? '' : 'Headless Chrome has no side panel UI; confirm on a real Chrome window.' });
+    }
+  }
 
   // ---- W-PANEL-LAYOUT: the panel adapts live to its width (R-23): under 400 px the player stacks (no art slice,
   // small cover top right, full-width transport); from 400 px up it is the normal layout. Chrome's own floor is 360 px. ----
+  if (want('W-PANEL-LAYOUT')) {
   const panelPage = await context.newPage();
   const panelErrors = [];
   panelPage.on('pageerror', (e) => panelErrors.push(String(e)));
@@ -1816,9 +1922,11 @@ try {
     stackedOk(w300, 130) && stackedOk(w360, 150) && normalOk(w400, 150) && normalOk(w440, 200) && normalOk(w480, 250) && panelErrors.length === 0
       && bandBtn.text === 'MID' && !bandBtn.hasIcon && bandBtn.size === 40 && bandBtn.allFit && bandBtn.words.join(' ') === 'PITCH HPF LOW MID HI AUTO MATCH VOL LIM CEIL'
       && bandOff.off && bandOff.struck && bandOff.rowDim ? 'PASS' : 'FAIL',
-    { w300, w360, w400, w440, w480, bandBtn, bandOff, panelErrors, screenshots: [300, 360, 400, 440, 480].map((w) => `results/${label}/panel-${w}.png`) });
+    { w300, w360, w400, w440, w480, bandBtn, bandOff, panelErrors, screenshots: [300, 360, 400, 440, 480].map((w) => join(outDir, `panel-${w}.png`)) });
+  }
 
   // ---- W-MOVIE-CONTRAST: the Movie badge text stays at least 4.5:1 on every theme, in every state ----
+  if (want('W-MOVIE-CONTRAST')) {
   const contrast = await popup.evaluate(() => {
     const parse = (c) => {
       const m = /rgba?\(([^)]+)\)/.exec(c || '');
@@ -1886,8 +1994,11 @@ try {
   });
   record('W-MOVIE-CONTRAST', 'Movie badge, #movie-status-line (off, on, manual-off, alert), and locked Pitch labels stay at least 4.5:1 on all five themes',
     contrast.every((r) => r.ratio >= 4.5) ? 'PASS' : 'FAIL', contrast);
+  }
 
   // ---- W-MOVIE-MODE: audio stays on the large buffer; video switches to the short one; the button can force either ----
+  let popupMovie = popup;
+  if (want('W-MOVIE-MODE')) {
   const movieBadge = () => popup.evaluate(() => {
     const b = document.getElementById('btn-movie-mode');
     return { text: b.textContent.trim(), cls: b.className, pressed: b.getAttribute('aria-pressed') };
@@ -2010,7 +2121,7 @@ try {
   await sleep(2200);
   const restoredEng = await movieEngine();
   const restoredState = await workerMovie();
-  let popupMovie = adopt(await openPopup());
+  popupMovie = adopt(await openPopup());
   await sleep(600);
   const movieReopened = await popupMovie.evaluate(() => document.getElementById('btn-movie-mode').textContent.trim());
   await writeFrom(popupMovie, { type: 'EDIT_PARAMS', params: { bass: 9, hpf: 80, gain: 1.2, semitones: 0 } });
@@ -2124,8 +2235,10 @@ try {
       audioLabel, audioOn, audioOnEng, audioOff, audioAuto, stopped: { movieMode: stopped?.movieMode, movieOverride: stopped?.movieOverride },
       bases: { playback: audioEng && audioEng.base, interactive: videoEng && videoEng.base }
     });
+  }
 
   // ---- W-MOVIE-PITCH-LOCK: Movie mode locks Pitch off (0 st, wet=0/dry=1), preserves saved preset pitch without marking Modified, blocks Pitch controls with a height-neutral alert, and restores Pitch when Movie mode turns off (L-02, 1.5.6) ----
+  if (want('W-MOVIE-PITCH-LOCK')) {
   const pitchLock = await (async () => {
     const pPage = await context.newPage();
     watchRequests(pPage);
@@ -2307,58 +2420,80 @@ try {
     && pitchLock.engOff?.movie === false && pitchLock.engOff?.target === 4 && pitchLock.engOff?.savedSemitones === 4;
   record('W-MOVIE-PITCH-LOCK', 'Movie mode locks Pitch off (0 st, wet=0/dry=1), keeps saved preset semitones without marking Modified, blocks Pitch controls with a height-neutral 16 px status-line alert (0.0 px body/slider shift), and restores Pitch when Movie mode turns off',
     pitchLockOk ? 'PASS' : 'FAIL', pitchLock);
+  }
 
   // ---- W-FALLBACK-WINDOW: the Stay-open window page ----
-  const fbPage = await context.newPage();
-  const fbErrors = [];
-  fbPage.on('pageerror', (e) => fbErrors.push(String(e)));
-  watchRequests(fbPage);
-  const fbUrl = await sw.evaluate(() => typeof FALLBACK_WINDOW_URL !== 'undefined' ? FALLBACK_WINDOW_URL : 'miniplayer.html');
-  await fbPage.goto(`chrome-extension://${EXT_ID}/${fbUrl}`);
-  await sleep(1500);
-  const fbTitle = await fbPage.locator('#player-title').first().textContent().catch(() => null);
-  await shot(fbPage, 'fallback-window.png');
-  record('W-FALLBACK-WINDOW', 'Stay-open window page loads without script errors and shows the track',
-    fbErrors.length === 0 && fbTitle === 'Synthetic Tone' ? 'PASS' : 'FAIL', { url: fbUrl, pageErrors: fbErrors, fbTitle });
+  const fbUrl = want('W-FALLBACK-WINDOW', 'W-MINIBAR', 'W-FALLBACK-SINGLE')
+    ? await sw.evaluate(() => typeof FALLBACK_WINDOW_URL !== 'undefined' ? FALLBACK_WINDOW_URL : 'miniplayer.html')
+    : null;
+  if (want('W-FALLBACK-WINDOW', 'W-MINIBAR')) {
+    const fbPage = await context.newPage();
+    const fbErrors = [];
+    fbPage.on('pageerror', (e) => fbErrors.push(String(e)));
+    watchRequests(fbPage);
+    await fbPage.goto(`chrome-extension://${EXT_ID}/${fbUrl}`);
+    await sleep(1500);
+    if (want('W-FALLBACK-WINDOW')) {
+      const fbTitle = await fbPage.locator('#player-title').first().textContent().catch(() => null);
+      await shot(fbPage, 'fallback-window.png');
+      record('W-FALLBACK-WINDOW', 'Stay-open window page loads without script errors and shows the track',
+        fbErrors.length === 0 && fbTitle === 'Synthetic Tone' ? 'PASS' : 'FAIL', { url: fbUrl, pageErrors: fbErrors, fbTitle });
+    }
 
-  // ---- W-MINIBAR: Document Picture-in-Picture from the Stay-open page (a real click) ----
-  const pipSupported = await fbPage.evaluate(() => 'documentPictureInPicture' in window);
-  if (pipSupported) {
-    await fbPage.click('#btn-minibar');
-    await sleep(1200);
-    const mb = await fbPage.evaluate(() => {
-      const w = window.documentPictureInPicture.window;
-      if (!w) return { opened: false, hint: document.getElementById('hint').textContent };
-      const d = w.document;
-      return { opened: true, title: d.getElementById('mb-title')?.textContent, hasPlay: !!d.getElementById('mb-play'), hasEq: !!d.getElementById('mb-eq'), width: w.innerWidth, height: w.innerHeight };
-    });
-    if (mb.opened) await fbPage.evaluate(() => window.documentPictureInPicture.window.close());
-    record('W-MINIBAR', 'Mini bar opens as a Document PiP window from the Stay-open page and shows the track',
-      mb.opened && mb.title === 'Synthetic Tone' && mb.hasPlay && mb.hasEq ? 'PASS' : 'FAIL', mb);
-  } else {
-    record('W-MINIBAR', 'Mini bar (Document PiP) from the Stay-open page', 'NOT RUN', { reason: 'documentPictureInPicture unavailable in this browser mode' });
+    // ---- W-MINIBAR: Document Picture-in-Picture from the Stay-open page (a real click) ----
+    if (want('W-MINIBAR')) {
+      const pipSupported = await fbPage.evaluate(() => 'documentPictureInPicture' in window);
+      if (pipSupported) {
+        await fbPage.click('#btn-minibar');
+        await sleep(1200);
+        const mb = await fbPage.evaluate(() => {
+          const w = window.documentPictureInPicture.window;
+          if (!w) return { opened: false, hint: document.getElementById('hint').textContent };
+          const d = w.document;
+          return { opened: true, title: d.getElementById('mb-title')?.textContent, hasPlay: !!d.getElementById('mb-play'), hasEq: !!d.getElementById('mb-eq'), width: w.innerWidth, height: w.innerHeight };
+        });
+        if (mb.opened) await fbPage.evaluate(() => window.documentPictureInPicture.window.close());
+        record('W-MINIBAR', 'Mini bar opens as a Document PiP window from the Stay-open page and shows the track',
+          mb.opened && mb.title === 'Synthetic Tone' && mb.hasPlay && mb.hasEq ? 'PASS' : 'FAIL', mb);
+      } else {
+        record('W-MINIBAR', 'Mini bar (Document PiP) from the Stay-open page', 'NOT RUN', { reason: 'documentPictureInPicture unavailable in this browser mode' });
+      }
+    }
+    await fbPage.close();
   }
-  await fbPage.close();
 
   // ---- W-FALLBACK-SINGLE: repeated "open window" requests reuse one window ----
-  await sendFrom(popupMovie, { type: 'OPEN_WINDOW' });
-  await sleep(800);
-  await sendFrom(popupMovie, { type: 'OPEN_WINDOW' });
-  await sleep(800);
-  const fbCount = await sw.evaluate(async (u) => (await chrome.runtime.getContexts({ contextTypes: ['TAB'] }))
-    .filter((c) => c.documentUrl && c.documentUrl.startsWith(chrome.runtime.getURL(u))).length, fbUrl);
-  record('W-FALLBACK-SINGLE', 'Opening the Stay-open window twice keeps a single window', fbCount === 1 ? 'PASS' : 'FAIL', { fbCount });
-  for (const pg of context.pages()) if (pg.url().includes('undocked=true')) await pg.close();
+  if (want('W-FALLBACK-SINGLE')) {
+    await sendFrom(popupMovie, { type: 'OPEN_WINDOW' });
+    await sleep(800);
+    await sendFrom(popupMovie, { type: 'OPEN_WINDOW' });
+    await sleep(800);
+    const fbCount = await sw.evaluate(async (u) => (await chrome.runtime.getContexts({ contextTypes: ['TAB'] }))
+      .filter((c) => c.documentUrl && c.documentUrl.startsWith(chrome.runtime.getURL(u))).length, fbUrl);
+    record('W-FALLBACK-SINGLE', 'Opening the Stay-open window twice keeps a single window', fbCount === 1 ? 'PASS' : 'FAIL', { fbCount });
+    for (const pg of context.pages()) if (pg.url().includes('undocked=true')) await pg.close();
+  }
 
   // ---- W-NO-REMOTE-REQUESTS: nothing is contacted beyond the local fixture server ----
-  const remote = remoteRequests();
-  record('W-NO-REMOTE-REQUESTS', 'Popup, windows and page script make no requests beyond the local fixture server (no Tidal API, no telemetry)',
-    remote.length === 0 ? 'PASS' : 'FAIL', { requestsSeen: allRequests.length, remote: remote.slice(0, 10), note: 'On real Tidal the popup also loads the cover image from Tidal\'s image server.' });
+  if (want('W-NO-REMOTE-REQUESTS')) {
+    const remote = remoteRequests();
+    record('W-NO-REMOTE-REQUESTS', 'Popup, windows and page script make no requests beyond the local fixture server (no Tidal API, no telemetry)',
+      remote.length === 0 ? 'PASS' : 'FAIL', { requestsSeen: allRequests.length, remote: remote.slice(0, 10), note: 'On real Tidal the popup also loads the cover image from Tidal\'s image server.' });
+  }
 
-  await shot(popupMovie, 'popup-final.png');
-  record('W-NO-PAGE-ERRORS', 'No uncaught errors in popup / fake Tidal page during run',
-    popupErrors.length === 0 && tidalErrors.length === 0 ? 'PASS' : 'FAIL', { popupErrors, tidalErrors });
+  if (want('W-NO-PAGE-ERRORS')) {
+    await shot(popupMovie, 'popup-final.png');
+    record('W-NO-PAGE-ERRORS', 'No uncaught errors in popup / fake Tidal page during run',
+      popupErrors.length === 0 && tidalErrors.length === 0 ? 'PASS' : 'FAIL', { popupErrors, tidalErrors });
+  }
 
+  const LATE_IDS = [
+    'W-REINJECT-ORPHAN', 'W-JUMP-NARROW', 'W-JUMP-NARROW-ELEMENT', 'W-JUMP-END',
+    'W-JUMP-END-QUEUE-END', 'W-JUMP-END-NO-NEXT', 'W-NEXT-THEN-JUMP', 'W-JUMP-NOOP-HANDLER',
+    'W-JUMP-END-NOOP-NEXT', 'W-JUMP-DEADBAR', 'W-JUMP-USER-WINS', 'W-JUMP-FEEDBACK',
+    'W-BRIDGE-PAUSE-TIME', 'W-BRIDGE-SCOPE', 'W-NO-REMOTE-REQUESTS-LATE'
+  ];
+  if (want(...LATE_IDS)) {
   // ---- W-REINJECT-ORPHAN: a tab whose page script is not listening (as after an update or a Reload on the card, which
   // orphans the old copy) still works: the worker re-injects the page script and the screen shows the track ----
   // (A real chrome.runtime.reload() cannot be used here: in this headless setup the extension does not come back.)
@@ -2367,26 +2502,28 @@ try {
   if (!popupMovie.isClosed()) await popupMovie.close();
   const panelClosed = await evalExtensionDoc('popup.html?panel=1', 'window.close()'); // the side panel from W-STAY-OPEN polls too
   await sleep(500);
-  const orphan = await context.newPage();
-  watchRequests(orphan);
-  await orphan.goto(TIDAL_URL + '?hang=1', { waitUntil: 'commit' });
-  await sleep(1500);
-  const orphanTabId = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u + '*' }))[0]?.id, TIDAL_URL.split('?')[0]);
-  const probe = (id) => sw.evaluate(async (tabId) => { try { const r = await chrome.tabs.sendMessage(tabId, { type: 'GET_TRACK_INFO' }); return r?.title || 'answered'; } catch (e) { return e.message; } }, id);
-  const before = await probe(orphanTabId);
-  const openedR = await openPopup();
-  const popupRErrors = openedR.errors;
-  const popupR = adopt(openedR);
-  await sleep(2500);
-  const titleAfter = await popupR.locator('#player-title').textContent().catch(() => null);
-  const after = await probe(orphanTabId);
-  const reinjections = await sw.evaluate((id) => (typeof reinjectedTabs !== 'undefined' ? reinjectedTabs.get(id) : undefined) ?? 0, orphanTabId);
-  await shot(popupR, 'popup-orphan-tab.png');
-  await popupR.close();
-  await orphan.close();
-  record('W-REINJECT-ORPHAN', 'A tab with no listening page script (orphaned by an update/Reload) gets it re-injected by the worker: the screen shows its track',
-    reinjections >= 1 && titleAfter === 'Synthetic Tone' && after === 'Synthetic Tone' && popupRErrors.length === 0 ? 'PASS' : 'FAIL',
-    { pageScriptBefore: before, reinjectionsByWorker: reinjections, titleShown: titleAfter, pageScriptAfter: after, panelClosed, popupRErrors, screenshot: `results/${label}/popup-orphan-tab.png` });
+  if (want('W-REINJECT-ORPHAN')) {
+    const orphan = await context.newPage();
+    watchRequests(orphan);
+    await orphan.goto(TIDAL_URL + '?hang=1', { waitUntil: 'commit' });
+    await sleep(1500);
+    const orphanTabId = await sw.evaluate(async (u) => (await chrome.tabs.query({ url: u + '*' }))[0]?.id, TIDAL_URL.split('?')[0]);
+    const probe = (id) => sw.evaluate(async (tabId) => { try { const r = await chrome.tabs.sendMessage(tabId, { type: 'GET_TRACK_INFO' }); return r?.title || 'answered'; } catch (e) { return e.message; } }, id);
+    const before = await probe(orphanTabId);
+    const openedR = await openPopup();
+    const popupRErrors = openedR.errors;
+    const popupR = adopt(openedR);
+    await sleep(2500);
+    const titleAfter = await popupR.locator('#player-title').textContent().catch(() => null);
+    const after = await probe(orphanTabId);
+    const reinjections = await sw.evaluate((id) => (typeof reinjectedTabs !== 'undefined' ? reinjectedTabs.get(id) : undefined) ?? 0, orphanTabId);
+    const orphanShot = await shot(popupR, 'popup-orphan-tab.png');
+    await popupR.close();
+    await orphan.close();
+    record('W-REINJECT-ORPHAN', 'A tab with no listening page script (orphaned by an update/Reload) gets it re-injected by the worker: the screen shows its track',
+      reinjections >= 1 && titleAfter === 'Synthetic Tone' && after === 'Synthetic Tone' && popupRErrors.length === 0 ? 'PASS' : 'FAIL',
+      { pageScriptBefore: before, reinjectionsByWorker: reinjections, titleShown: titleAfter, pageScriptAfter: after, panelClosed, popupRErrors, screenshot: orphanShot });
+  }
 
   // ---- 1.5.3: a narrow Tidal page drops its seek bar and time labels. The jumps then go through Tidal's own page
   // (page-bridge.js, world MAIN): its media-session seek handler, else the media element that last played. A forward
@@ -2406,32 +2543,36 @@ try {
   };
   const settle = async (pg, t) => { await pg.evaluate((x) => { window.audioEl.currentTime = x; }, t); await sleep(2300); };
 
-  const narrowSession = await jumpCase('?narrow=1&media=detached&session=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 2);
-    const meta = await pp.locator('#player-meta').textContent();
-    const t0 = await pg.evaluate(() => window.audioEl.currentTime);
-    await pp.click('#player-btn-fwd30'); await sleep(900);
-    const t1 = await pg.evaluate(() => window.audioEl.currentTime);
-    await sleep(1600);
-    await pp.click('#player-btn-back15'); await sleep(900);
-    const t2 = await pg.evaluate(() => window.audioEl.currentTime);
-    const clicks = await pg.evaluate(() => window.clicks);
-    return { meta, fwd: +(t1 - t0).toFixed(2), back: +(t2 - t1).toFixed(2), sessionSeeks: clicks.sessionSeek, barSeeks: clicks.seek, errs, ppErrors };
-  });
-  record('W-JUMP-NARROW', 'With the seek bar and time labels gone (narrow Tidal page) and the media element out of reach, +30 / -15 go through Tidal\'s own seek handler, and the time still shows',
-    narrowSession.fwd > 28 && narrowSession.fwd < 33 && narrowSession.back > -18.5 && narrowSession.back < -12 && narrowSession.sessionSeeks === 2
-      && /\d:\d\d \/ 1:00/.test(narrowSession.meta) && narrowSession.errs.length === 0 && narrowSession.ppErrors.length === 0 ? 'PASS' : 'FAIL', narrowSession);
+  if (want('W-JUMP-NARROW')) {
+    const narrowSession = await jumpCase('?narrow=1&media=detached&session=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 2);
+      const meta = await pp.locator('#player-meta').textContent();
+      const t0 = await pg.evaluate(() => window.audioEl.currentTime);
+      await pp.click('#player-btn-fwd30'); await sleep(900);
+      const t1 = await pg.evaluate(() => window.audioEl.currentTime);
+      await sleep(1600);
+      await pp.click('#player-btn-back15'); await sleep(900);
+      const t2 = await pg.evaluate(() => window.audioEl.currentTime);
+      const clicks = await pg.evaluate(() => window.clicks);
+      return { meta, fwd: +(t1 - t0).toFixed(2), back: +(t2 - t1).toFixed(2), sessionSeeks: clicks.sessionSeek, barSeeks: clicks.seek, errs, ppErrors };
+    });
+    record('W-JUMP-NARROW', 'With the seek bar and time labels gone (narrow Tidal page) and the media element out of reach, +30 / -15 go through Tidal\'s own seek handler, and the time still shows',
+      narrowSession.fwd > 28 && narrowSession.fwd < 33 && narrowSession.back > -18.5 && narrowSession.back < -12 && narrowSession.sessionSeeks === 2
+        && /\d:\d\d \/ 1:00/.test(narrowSession.meta) && narrowSession.errs.length === 0 && narrowSession.ppErrors.length === 0 ? 'PASS' : 'FAIL', narrowSession);
+  }
 
-  const narrowElement = await jumpCase('?narrow=1&media=closed', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 2);
-    const meta = await pp.locator('#player-meta').textContent();
-    const t0 = await pg.evaluate(() => window.audioEl.currentTime);
-    await pp.click('#player-btn-fwd30'); await sleep(900);
-    const t1 = await pg.evaluate(() => window.audioEl.currentTime);
-    return { meta, fwd: +(t1 - t0).toFixed(2), errs, ppErrors };
-  });
-  record('W-JUMP-NARROW-ELEMENT', 'Same without any media-session handler, the element in a closed shadow root: +30 moves the element that played',
-    narrowElement.fwd > 28 && narrowElement.fwd < 33 && /\d:\d\d \/ 1:00/.test(narrowElement.meta) && narrowElement.errs.length === 0 && narrowElement.ppErrors.length === 0 ? 'PASS' : 'FAIL', narrowElement);
+  if (want('W-JUMP-NARROW-ELEMENT')) {
+    const narrowElement = await jumpCase('?narrow=1&media=closed', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 2);
+      const meta = await pp.locator('#player-meta').textContent();
+      const t0 = await pg.evaluate(() => window.audioEl.currentTime);
+      await pp.click('#player-btn-fwd30'); await sleep(900);
+      const t1 = await pg.evaluate(() => window.audioEl.currentTime);
+      return { meta, fwd: +(t1 - t0).toFixed(2), errs, ppErrors };
+    });
+    record('W-JUMP-NARROW-ELEMENT', 'Same without any media-session handler, the element in a closed shadow root: +30 moves the element that played',
+      narrowElement.fwd > 28 && narrowElement.fwd < 33 && /\d:\d\d \/ 1:00/.test(narrowElement.meta) && narrowElement.errs.length === 0 && narrowElement.ppErrors.length === 0 ? 'PASS' : 'FAIL', narrowElement);
+  }
 
   // Test the hold *before* Next confirms. The instant fixture often confirms
   // inside 150 ms, when R-30 already allows a deliberate jump on the new track.
@@ -2454,105 +2595,122 @@ try {
       }
     }, first);
   }
-  const atEnd = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    const before = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ...window.clicks }));
-    await jumpWhileChanging(pp, '#player-btn-fwd30');
-    await sleep(1200);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
-    await sleep(1500);
-    const shown = await pp.locator('#player-title').textContent();
-    return { nextClicks: after.next - before.next, barSeeks: after.seek - before.seek, title: after.title, shown, t1: +after.t.toFixed(2), errs, ppErrors };
-  });
-  record('W-JUMP-END', '+30 with less than 30 s left goes to the next track (Tidal\'s Next), with no seek; a quick second click neither skips the new track nor moves it',
-    atEnd.nextClicks === 1 && atEnd.barSeeks === 0 && atEnd.title === 'Synthetic Tone 2' && atEnd.shown === 'Synthetic Tone 2' && atEnd.t1 < 5
-      && atEnd.errs.length === 0 && atEnd.ppErrors.length === 0 ? 'PASS' : 'FAIL', atEnd);
+  if (want('W-JUMP-END')) {
+    const atEnd = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      const before = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ...window.clicks }));
+      await jumpWhileChanging(pp, '#player-btn-fwd30');
+      await sleep(1200);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
+      await sleep(1500);
+      const shown = await pp.locator('#player-title').textContent();
+      return { nextClicks: after.next - before.next, barSeeks: after.seek - before.seek, title: after.title, shown, t1: +after.t.toFixed(2), errs, ppErrors };
+    });
+    record('W-JUMP-END', '+30 with less than 30 s left goes to the next track (Tidal\'s Next), with no seek; a quick second click neither skips the new track nor moves it',
+      atEnd.nextClicks === 1 && atEnd.barSeeks === 0 && atEnd.title === 'Synthetic Tone 2' && atEnd.shown === 'Synthetic Tone 2' && atEnd.t1 < 5
+        && atEnd.errs.length === 0 && atEnd.ppErrors.length === 0 ? 'PASS' : 'FAIL', atEnd);
+  }
 
-  const atEndDisabled = await jumpCase('?nextdisabled=1&session=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    await pp.click('#player-btn-fwd30'); await sleep(1500);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, sessionNext: window.clicks.sessionNext, next: window.clicks.next }));
-    return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
-  });
-  record('W-JUMP-END-QUEUE-END', 'At the end of the queue (Next disabled, a next-track handler present), +30 near the end plays the track out instead',
-    atEndDisabled.t > 59 && atEndDisabled.sessionNext === 0 && atEndDisabled.next === 0 && atEndDisabled.errs.length === 0 && atEndDisabled.ppErrors.length === 0 ? 'PASS' : 'FAIL', atEndDisabled);
+  if (want('W-JUMP-END-QUEUE-END')) {
+    const atEndDisabled = await jumpCase('?nextdisabled=1&session=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      await pp.click('#player-btn-fwd30'); await sleep(1500);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, sessionNext: window.clicks.sessionNext, next: window.clicks.next }));
+      return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
+    });
+    record('W-JUMP-END-QUEUE-END', 'At the end of the queue (Next disabled, a next-track handler present), +30 near the end plays the track out instead',
+      atEndDisabled.t > 59 && atEndDisabled.sessionNext === 0 && atEndDisabled.next === 0 && atEndDisabled.errs.length === 0 && atEndDisabled.ppErrors.length === 0 ? 'PASS' : 'FAIL', atEndDisabled);
+  }
 
-  const atEndNoNext = await jumpCase('?narrow=1&media=detached&nonext=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    await pp.click('#player-btn-fwd30'); await sleep(1200);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended }));
-    return { t1: +after.t.toFixed(2), ended: after.ended, errs, ppErrors };
-  });
-  const atEndPaused = await jumpCase('?narrow=1&media=detached&nonext=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    await pg.click('#footer-play'); await sleep(1500); // paused
-    await pp.click('#player-btn-fwd30'); await sleep(1200);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, paused: window.audioEl.paused }));
-    return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
-  });
-  record('W-JUMP-END-NO-NEXT', 'With no Next button and no Tidal handler, +30 near the end plays the track out to its end; when paused, it goes to the very end',
-    atEndNoNext.t1 > 59 && atEndPaused.t > 59.9 && atEndPaused.ended && atEndNoNext.errs.length === 0 && atEndNoNext.ppErrors.length === 0
-      && atEndPaused.errs.length === 0 && atEndPaused.ppErrors.length === 0 ? 'PASS' : 'FAIL', { playing: atEndNoNext, paused: atEndPaused });
+  if (want('W-JUMP-END-NO-NEXT')) {
+    const atEndNoNext = await jumpCase('?narrow=1&media=detached&nonext=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      await pp.click('#player-btn-fwd30'); await sleep(1200);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended }));
+      return { t1: +after.t.toFixed(2), ended: after.ended, errs, ppErrors };
+    });
+    const atEndPaused = await jumpCase('?narrow=1&media=detached&nonext=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      await pg.click('#footer-play'); await sleep(1500); // paused
+      await pp.click('#player-btn-fwd30'); await sleep(1200);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, paused: window.audioEl.paused }));
+      return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
+    });
+    record('W-JUMP-END-NO-NEXT', 'With no Next button and no Tidal handler, +30 near the end plays the track out to its end; when paused, it goes to the very end',
+      atEndNoNext.t1 > 59 && atEndPaused.t > 59.9 && atEndPaused.ended && atEndNoNext.errs.length === 0 && atEndNoNext.ppErrors.length === 0
+        && atEndPaused.errs.length === 0 && atEndPaused.ppErrors.length === 0 ? 'PASS' : 'FAIL', { playing: atEndNoNext, paused: atEndPaused });
+  }
 
   // ---- Review round 2: each route is checked; a route that does nothing hands over to the next; anything else
   // moving the playback during the check (the user in Tidal itself) wins; Next on the screen also holds jumps. ----
-  const nextThenJump = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    await jumpWhileChanging(pp, '#player-btn-next');
-    await sleep(1500);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
-    return { next: after.next, seek: after.seek, title: after.title, t: +after.t.toFixed(2), errs, ppErrors };
-  });
-  record('W-NEXT-THEN-JUMP', 'Next on the screen and +30 straight after: one new track, not skipped and not moved to the old track\'s time',
-    nextThenJump.next === 1 && nextThenJump.seek === 0 && nextThenJump.title === 'Synthetic Tone 2' && nextThenJump.t < 5
-      && nextThenJump.errs.length === 0 && nextThenJump.ppErrors.length === 0 ? 'PASS' : 'FAIL', nextThenJump);
+  if (want('W-NEXT-THEN-JUMP')) {
+    const nextThenJump = await jumpCase('?tracks=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      await jumpWhileChanging(pp, '#player-btn-next');
+      await sleep(1500);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, title: document.querySelector('[data-test="footer-track-title"]').textContent, ...window.clicks }));
+      return { next: after.next, seek: after.seek, title: after.title, t: +after.t.toFixed(2), errs, ppErrors };
+    });
+    record('W-NEXT-THEN-JUMP', 'Next on the screen and +30 straight after: one new track, not skipped and not moved to the old track\'s time',
+      nextThenJump.next === 1 && nextThenJump.seek === 0 && nextThenJump.title === 'Synthetic Tone 2' && nextThenJump.t < 5
+        && nextThenJump.errs.length === 0 && nextThenJump.ppErrors.length === 0 ? 'PASS' : 'FAIL', nextThenJump);
+  }
 
-  const noopHandler = await jumpCase('?narrow=1&media=detached&session=noop', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 2);
-    const t0 = await pg.evaluate(() => window.audioEl.currentTime);
-    await pp.click('#player-btn-fwd30'); await sleep(2000);
-    const t1 = await pg.evaluate(() => window.audioEl.currentTime);
-    const c = await pg.evaluate(() => window.clicks);
-    return { fwd: +(t1 - t0).toFixed(2), handlerCalls: c.sessionSeek, errs, ppErrors };
-  });
-  record('W-JUMP-NOOP-HANDLER', 'A Tidal seek handler that does nothing hands over to the player element: +30 still moves',
-    noopHandler.fwd > 28 && noopHandler.fwd < 34 && noopHandler.handlerCalls === 1 && noopHandler.errs.length === 0 && noopHandler.ppErrors.length === 0 ? 'PASS' : 'FAIL', noopHandler);
+  if (want('W-JUMP-NOOP-HANDLER')) {
+    const noopHandler = await jumpCase('?narrow=1&media=detached&session=noop', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 2);
+      const t0 = await pg.evaluate(() => window.audioEl.currentTime);
+      await pp.click('#player-btn-fwd30'); await sleep(2000);
+      const t1 = await pg.evaluate(() => window.audioEl.currentTime);
+      const c = await pg.evaluate(() => window.clicks);
+      return { fwd: +(t1 - t0).toFixed(2), handlerCalls: c.sessionSeek, errs, ppErrors };
+    });
+    record('W-JUMP-NOOP-HANDLER', 'A Tidal seek handler that does nothing hands over to the player element: +30 still moves',
+      noopHandler.fwd > 28 && noopHandler.fwd < 34 && noopHandler.handlerCalls === 1 && noopHandler.errs.length === 0 && noopHandler.ppErrors.length === 0 ? 'PASS' : 'FAIL', noopHandler);
+  }
 
-  const noopNext = await jumpCase('?narrow=1&media=detached&nonext=1&session=noop', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 45);
-    await pg.click('#footer-play'); await sleep(1200); // paused
-    await pp.click('#player-btn-fwd30'); await sleep(6500);
-    const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, handlerCalls: window.clicks.sessionNext }));
-    return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
-  });
-  record('W-JUMP-END-NOOP-NEXT', 'No Next button and a next-track handler that does nothing: after 3 s +30 near the end still ends the track',
-    noopNext.t > 59.9 && noopNext.ended && noopNext.handlerCalls === 1 && noopNext.errs.length === 0 && noopNext.ppErrors.length === 0 ? 'PASS' : 'FAIL', noopNext);
+  if (want('W-JUMP-END-NOOP-NEXT')) {
+    const noopNext = await jumpCase('?narrow=1&media=detached&nonext=1&session=noop', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 45);
+      await pg.click('#footer-play'); await sleep(1200); // paused
+      await pp.click('#player-btn-fwd30'); await sleep(6500);
+      const after = await pg.evaluate(() => ({ t: window.audioEl.currentTime, ended: window.audioEl.ended, handlerCalls: window.clicks.sessionNext }));
+      return { ...after, t: +after.t.toFixed(2), errs, ppErrors };
+    });
+    record('W-JUMP-END-NOOP-NEXT', 'No Next button and a next-track handler that does nothing: after 3 s +30 near the end still ends the track',
+      noopNext.t > 59.9 && noopNext.ended && noopNext.handlerCalls === 1 && noopNext.errs.length === 0 && noopNext.ppErrors.length === 0 ? 'PASS' : 'FAIL', noopNext);
+  }
 
-  const deadBar = await jumpCase('?deadbar=1&session=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 2);
-    const t0 = await pg.evaluate(() => window.audioEl.currentTime);
-    await pp.click('#player-btn-fwd30'); await sleep(2200);
-    const t1 = await pg.evaluate(() => window.audioEl.currentTime);
-    const c = await pg.evaluate(() => window.clicks);
-    return { fwd: +(t1 - t0).toFixed(2), barEvents: c.seek, handlerSeeks: c.sessionSeek, errs, ppErrors };
-  });
-  record('W-JUMP-DEADBAR', 'A seek bar that is there but does nothing hands over to Tidal\'s seek handler after the check',
-    deadBar.fwd > 28 && deadBar.fwd < 35 && deadBar.barEvents === 1 && deadBar.handlerSeeks === 1 && deadBar.errs.length === 0 && deadBar.ppErrors.length === 0 ? 'PASS' : 'FAIL', deadBar);
+  if (want('W-JUMP-DEADBAR')) {
+    const deadBar = await jumpCase('?deadbar=1&session=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 2);
+      const t0 = await pg.evaluate(() => window.audioEl.currentTime);
+      await pp.click('#player-btn-fwd30'); await sleep(2200);
+      const t1 = await pg.evaluate(() => window.audioEl.currentTime);
+      const c = await pg.evaluate(() => window.clicks);
+      return { fwd: +(t1 - t0).toFixed(2), barEvents: c.seek, handlerSeeks: c.sessionSeek, errs, ppErrors };
+    });
+    record('W-JUMP-DEADBAR', 'A seek bar that is there but does nothing hands over to Tidal\'s seek handler after the check',
+      deadBar.fwd > 28 && deadBar.fwd < 35 && deadBar.barEvents === 1 && deadBar.handlerSeeks === 1 && deadBar.errs.length === 0 && deadBar.ppErrors.length === 0 ? 'PASS' : 'FAIL', deadBar);
+  }
 
-  const userWins = await jumpCase('?deadbar=1&session=1', async (pg, pp, errs, ppErrors) => {
-    await settle(pg, 2);
-    await pp.click('#player-btn-fwd30'); await sleep(300);
-    await pg.evaluate(() => { window.audioEl.currentTime = 12; }); // the user moves Tidal's own timeline meanwhile
-    await sleep(2000);
-    const t = await pg.evaluate(() => window.audioEl.currentTime);
-    const c = await pg.evaluate(() => window.clicks);
-    return { t: +t.toFixed(2), handlerSeeks: c.sessionSeek, errs, ppErrors };
-  });
-  record('W-JUMP-USER-WINS', 'If the playback is moved in Tidal itself during the check, the extension leaves it there (no fallback seek)',
-    userWins.t > 12 && userWins.t < 16 && userWins.handlerSeeks === 0 && userWins.errs.length === 0 && userWins.ppErrors.length === 0 ? 'PASS' : 'FAIL', userWins);
+  if (want('W-JUMP-USER-WINS')) {
+    const userWins = await jumpCase('?deadbar=1&session=1', async (pg, pp, errs, ppErrors) => {
+      await settle(pg, 2);
+      await pp.click('#player-btn-fwd30'); await sleep(300);
+      await pg.evaluate(() => { window.audioEl.currentTime = 12; }); // the user moves Tidal's own timeline meanwhile
+      await sleep(2000);
+      const t = await pg.evaluate(() => window.audioEl.currentTime);
+      const c = await pg.evaluate(() => window.clicks);
+      return { t: +t.toFixed(2), handlerSeeks: c.sessionSeek, errs, ppErrors };
+    });
+    record('W-JUMP-USER-WINS', 'If the playback is moved in Tidal itself during the check, the extension leaves it there (no fallback seek)',
+      userWins.t > 12 && userWins.t < 16 && userWins.handlerSeeks === 0 && userWins.errs.length === 0 && userWins.ppErrors.length === 0 ? 'PASS' : 'FAIL', userWins);
+  }
 
   // ---- W-JUMP-FEEDBACK: the investigation's working and silent-failure states, on both shared surfaces.
   // Existing W-JUMP checks above are intentionally unchanged. All pages here remain synthetic and silent.
+  if (want('W-JUMP-FEEDBACK')) {
   const feedbackCases = [];
   const feedbackHint = (pp) => pp.evaluate(() => {
     const el = document.getElementById('hint');
@@ -2988,67 +3146,75 @@ try {
   }
   record('W-JUMP-FEEDBACK', 'Confirmed jumps clear feedback; every investigated silent failure is explained, without changing popup/panel height',
     feedbackCases.every((c) => c.pass) ? 'PASS' : 'FAIL', { passed: feedbackCases.filter((c) => c.pass).length, total: feedbackCases.length, cases: feedbackCases });
+  }
 
   // ---- W-BRIDGE-PAUSE-TIME: with only Tidal's position report (no element known), paused time is not counted ----
-  const pauseTime = await (async () => {
-    const pg = await context.newPage();
-    watchRequests(pg);
-    await pg.goto(TIDAL_URL + '?session=1');
-    await sleep(700);
-    const ask = () => pg.evaluate(() => {
-      const id = `harness-${Math.random()}`;
-      let reply;
-      const on = (e) => { const m = JSON.parse(e.detail); if (m.id === id) reply = m.reply; };
-      document.addEventListener('tme-bridge-reply', on);
-      document.dispatchEvent(new CustomEvent('tme-bridge-request', { detail: JSON.stringify({ id, op: 'state' }) }));
-      document.removeEventListener('tme-bridge-reply', on);
-      return reply;
-    });
-    await pg.evaluate(() => { navigator.mediaSession.playbackState = 'playing'; navigator.mediaSession.setPositionState({ duration: 60, position: 20, playbackRate: 1 }); });
-    await sleep(1000); const playing = await ask();
-    await pg.evaluate(() => { navigator.mediaSession.playbackState = 'paused'; });
-    await sleep(1000); const paused = await ask();
-    await pg.evaluate(() => { navigator.mediaSession.playbackState = 'playing'; });
-    await sleep(1000); const resumed = await ask();
-    const stateReads = await pg.evaluate(() => navigator.mediaSession.playbackState);
-    await pg.close();
-    const r = (x) => x && +x.currentTime.toFixed(2);
-    return { from: playing && playing.from, playing: r(playing), paused: r(paused), resumed: r(resumed), stateReads };
-  })();
-  record('W-BRIDGE-PAUSE-TIME', 'Time from Tidal\'s position report alone stops while paused and goes on from there (no rewind, no paused time counted)',
-    pauseTime.from === 'session' && Math.abs(pauseTime.playing - 21) < 0.3 && Math.abs(pauseTime.paused - 21) < 0.3 && Math.abs(pauseTime.resumed - 22) < 0.3
-      && pauseTime.stateReads === 'playing' ? 'PASS' : 'FAIL', pauseTime);
+  if (want('W-BRIDGE-PAUSE-TIME')) {
+    const pauseTime = await (async () => {
+      const pg = await context.newPage();
+      watchRequests(pg);
+      await pg.goto(TIDAL_URL + '?session=1');
+      await sleep(700);
+      const ask = () => pg.evaluate(() => {
+        const id = `harness-${Math.random()}`;
+        let reply;
+        const on = (e) => { const m = JSON.parse(e.detail); if (m.id === id) reply = m.reply; };
+        document.addEventListener('tme-bridge-reply', on);
+        document.dispatchEvent(new CustomEvent('tme-bridge-request', { detail: JSON.stringify({ id, op: 'state' }) }));
+        document.removeEventListener('tme-bridge-reply', on);
+        return reply;
+      });
+      await pg.evaluate(() => { navigator.mediaSession.playbackState = 'playing'; navigator.mediaSession.setPositionState({ duration: 60, position: 20, playbackRate: 1 }); });
+      await sleep(1000); const playing = await ask();
+      await pg.evaluate(() => { navigator.mediaSession.playbackState = 'paused'; });
+      await sleep(1000); const paused = await ask();
+      await pg.evaluate(() => { navigator.mediaSession.playbackState = 'playing'; });
+      await sleep(1000); const resumed = await ask();
+      const stateReads = await pg.evaluate(() => navigator.mediaSession.playbackState);
+      await pg.close();
+      const r = (x) => x && +x.currentTime.toFixed(2);
+      return { from: playing && playing.from, playing: r(playing), paused: r(paused), resumed: r(resumed), stateReads };
+    })();
+    record('W-BRIDGE-PAUSE-TIME', 'Time from Tidal\'s position report alone stops while paused and goes on from there (no rewind, no paused time counted)',
+      pauseTime.from === 'session' && Math.abs(pauseTime.playing - 21) < 0.3 && Math.abs(pauseTime.paused - 21) < 0.3 && Math.abs(pauseTime.resumed - 22) < 0.3
+        && pauseTime.stateReads === 'playing' ? 'PASS' : 'FAIL', pauseTime);
+  }
 
   // ---- W-BRIDGE-SCOPE: the page-world helper changes nothing outside Tidal ----
-  const plain = await context.newPage();
-  await plain.goto(MEDIA_URL);
-  await sleep(500);
-  const plainNative = await plain.evaluate(() => ({
-    play: /\[native code\]/.test(HTMLMediaElement.prototype.play.toString()),
-    session: !navigator.mediaSession || !Object.prototype.hasOwnProperty.call(navigator.mediaSession, 'setActionHandler'),
-    flag: '__tmePageBridge' in window
-  }));
-  await plain.close();
-  record('W-BRIDGE-SCOPE', 'Outside Tidal the page-world helper does nothing (play() and the media session untouched)',
-    plainNative.play && plainNative.session && !plainNative.flag ? 'PASS' : 'FAIL', plainNative);
+  if (want('W-BRIDGE-SCOPE')) {
+    const plain = await context.newPage();
+    await plain.goto(MEDIA_URL);
+    await sleep(500);
+    const plainNative = await plain.evaluate(() => ({
+      play: /\[native code\]/.test(HTMLMediaElement.prototype.play.toString()),
+      session: !navigator.mediaSession || !Object.prototype.hasOwnProperty.call(navigator.mediaSession, 'setActionHandler'),
+      flag: '__tmePageBridge' in window
+    }));
+    await plain.close();
+    record('W-BRIDGE-SCOPE', 'Outside Tidal the page-world helper does nothing (play() and the media session untouched)',
+      plainNative.play && plainNative.session && !plainNative.flag ? 'PASS' : 'FAIL', plainNative);
+  }
 
   // ---- W-NO-REMOTE-REQUESTS-LATE: the same audit over the whole run, including the 1.5.3 cases ----
-  const remoteLate = remoteRequests();
-  record('W-NO-REMOTE-REQUESTS-LATE', 'No request left the two local fixture origins during the whole run (1.5.3 cases included)',
-    remoteLate.length === 0 ? 'PASS' : 'FAIL', { requestsSeen: allRequests.length, remote: remoteLate.slice(0, 10), origins: localOrigins() });
+  if (want('W-NO-REMOTE-REQUESTS-LATE')) {
+    const remoteLate = remoteRequests();
+    record('W-NO-REMOTE-REQUESTS-LATE', 'No request left the two local fixture origins during the whole run (1.5.3 cases included)',
+      remoteLate.length === 0 ? 'PASS' : 'FAIL', { requestsSeen: allRequests.length, remote: remoteLate.slice(0, 10), origins: localOrigins() });
+  }
+  }
 } catch (e) {
   record('HARNESS', 'Harness exception', 'FAIL', String(e?.stack || e));
 } finally {
   const info = existsSync(join(extDir, 'BUILD_INFO.json')) ? JSON.parse(readFileSync(join(extDir, 'BUILD_INFO.json'), 'utf8')) : {};
   const summary = {
-    label, softwareRendering, ranAt: new Date().toISOString(), extensionDir: extDir, extensionId: EXT_ID,
-    browser: context.browser()?.version?.() || 'Chrome for Testing (chromium-1208)',
+    label, only: onlyRe ? onlyRe.source : null, softwareRendering, ranAt: new Date().toISOString(), extensionDir: extDir, extensionId: EXT_ID,
+    browser: context.browser()?.version?.() || 'Chrome for Testing',
     build: { version: info.version, commit: info.sourceCommit, dirty: info.sourceDirty, fingerprint: info.fingerprint },
     counts: results.reduce((m, r) => ({ ...m, [r.status]: (m[r.status] || 0) + 1 }), {}),
     results
   };
   writeFileSync(join(outDir, 'results.json'), JSON.stringify(summary, null, 2));
-  console.log('\n', summary.counts, `-> tests/results/${label}/results.json`);
+  console.log('\n', summary.counts, '->', join(outDir, 'results.json'));
   await context.close();
   for (const r of hanging) r.end();
   server.close();

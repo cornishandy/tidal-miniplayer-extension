@@ -61,6 +61,9 @@ class PhysicsView {
     this.frame = null;      // latest { input: dB[72], output: dB[72] } or null when nothing is processed
     this.frames = 0;        // draws of a live frame (used by the test harness)
     this.animFrameId = null;
+    this._bodeFreqW = 0;
+    this._bodeFreqs = null;
+    this._resizeObserver = null;
 
     // Colours follow the popup's visual theme (body.theme-*). No class = cyan.
     this.activeTheme = 'theme-cyan';
@@ -72,9 +75,39 @@ class PhysicsView {
       'theme-oled': { line: '#b388ff', glow: 'rgba(179,136,255,0.35)' }
     };
 
-    this.resize();
+    this.resize({ redraw: false });
+    if (typeof ResizeObserver === 'function') {
+      this._resizeObserver = new ResizeObserver((entries) => {
+        const win = this.doc.defaultView;
+        const dpr = (win && win.devicePixelRatio) || 1;
+        let changed = false;
+        for (const entry of entries) {
+          const c = entry.target;
+          const cr = entry.contentRect;
+          if (!cr || cr.width <= 0 || cr.height <= 0) continue;
+          const w = Math.max(1, Math.round(cr.width));
+          const h = Math.max(1, Math.round(cr.height));
+          if (this._applyCanvasSize(c, w, h, dpr)) changed = true;
+        }
+        if (changed) this._redrawAfterResize();
+      });
+      for (const c of [this.liveCanvas, this.bodeCanvas]) {
+        if (c) this._resizeObserver.observe(c);
+      }
+    }
     this.drawIdle();
     this.drawBode();
+  }
+
+  destroy() {
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this.animFrameId) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = null;
+    }
   }
 
   // Which bands are off. Accepts the legacy `eq` flag (whole 3-band EQ) from older saved presets.
@@ -96,28 +129,56 @@ class PhysicsView {
     return { w: canvas._logicalW || canvas.width, h: canvas._logicalH || canvas.height };
   }
 
-  // Draw 1:1 at the canvas's CSS size (crisp on Retina).
-  resize() {
+  _applyCanvasSize(c, w, h, dpr) {
+    if (c._logicalW === w && c._logicalH === h && c._dpr === dpr) return false;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    c._logicalW = w;
+    c._logicalH = h;
+    c._dpr = dpr;
+    const ctx = c === this.liveCanvas ? this.liveCtx : c === this.bodeCanvas ? this.bodeCtx : c.getContext('2d');
+    if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return true;
+  }
+
+  _checkDpr() {
     const win = this.doc.defaultView;
     const dpr = (win && win.devicePixelRatio) || 1;
+    let changed = false;
+    for (const c of [this.liveCanvas, this.bodeCanvas]) {
+      if (!c || !c._logicalW || !c._logicalH || c._dpr === dpr) continue;
+      if (this._applyCanvasSize(c, c._logicalW, c._logicalH, dpr)) changed = true;
+    }
+    return changed;
+  }
+
+  _redrawAfterResize() {
+    this.drawBode();
+    if (this.frame) this.drawLive(this.frame);
+    else this.drawIdle();
+  }
+
+  // Draw 1:1 at the canvas's CSS size (crisp on Retina).
+  resize({ redraw = true } = {}) {
+    const win = this.doc.defaultView;
+    const dpr = (win && win.devicePixelRatio) || 1;
+    let changed = false;
     for (const c of [this.liveCanvas, this.bodeCanvas]) {
       if (!c) continue;
       const rect = c.getBoundingClientRect();
       const w = Math.max(1, Math.round(rect.width || c.clientWidth || 300));
       const h = Math.max(1, Math.round(rect.height || c.clientHeight || 50));
-      if (c._logicalW === w && c._logicalH === h && c._dpr === dpr) continue;
-      c.width = Math.round(w * dpr);
-      c.height = Math.round(h * dpr);
-      c._logicalW = w; c._logicalH = h; c._dpr = dpr;
-      c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this._applyCanvasSize(c, w, h, dpr)) changed = true;
     }
+    if (changed && redraw) this._redrawAfterResize();
+    return changed;
   }
 
   updateState(params, isCapturing) {
     if (params) this.params = { ...this.params, bassShape: undefined, hpfSlope: undefined, ...params, stageBypass: { ...(params.stageBypass || this.params.stageBypass) } };
     if (typeof isCapturing === 'boolean') this.isCapturing = isCapturing;
     this.syncTheme();
-    this.resize();
+    this._checkDpr();
     this.updateReadout();
     this.drawBode();
     if (!this.frame) this.drawIdle();
@@ -144,7 +205,7 @@ class PhysicsView {
     this.animFrameId = null;
     if (!this.frame) { this.drawIdle(); return; }
     this.syncTheme();
-    this.resize();
+    if (this._checkDpr()) this.drawBode();
     this.drawLive(this.frame);
     this.frames++;
   }
@@ -181,18 +242,35 @@ class PhysicsView {
   }
 
   drawAxis(ctx, w, h, withLabels) {
+    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
     for (const f of [20, 60, 200, 1000, 5000, 20000]) {
       const x = this.xOf(f, w);
-      ctx.strokeStyle = 'rgba(255,255,255,0.05)';
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-      if (withLabels) {
-        ctx.font = '8px sans-serif';
-        ctx.fillStyle = '#666';
-        ctx.textAlign = 'center';
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+    }
+    ctx.stroke();
+    if (withLabels) {
+      ctx.font = '8px sans-serif';
+      ctx.fillStyle = '#666';
+      ctx.textAlign = 'center';
+      for (const f of [20, 60, 200, 1000, 5000, 20000]) {
+        const x = this.xOf(f, w);
         ctx.fillText(f >= 1000 ? `${f / 1000}k` : `${f}Hz`, Math.min(w - 12, Math.max(14, x)), h - 3);
       }
     }
+  }
+
+  bodeFreqTable(w) {
+    if (this._bodeFreqW === w && this._bodeFreqs) return this._bodeFreqs;
+    const freqs = [];
+    for (let px = 0; px <= w; px += 2) {
+      freqs.push(20 * Math.pow(1000, px / w));
+    }
+    this._bodeFreqW = w;
+    this._bodeFreqs = freqs;
+    return freqs;
   }
 
   // ---- live spectrum ----
@@ -292,10 +370,12 @@ class PhysicsView {
       ...(off.high || !p.high ? [] : [webAudioBiquad('highshelf', 5000, 1, p.high, fs)])
     ];
     const volDb = flat || off.gain ? 0 : 20 * Math.log10(Math.max(1e-3, p.gain || 1.0));
+    const freqs = this.bodeFreqTable(w);
     const curve = [];
     let most = 0;
-    for (let px = 0; px <= w; px += 2) {
-      const f = 20 * Math.pow(1000, px / w);
+    for (let i = 0; i < freqs.length; i++) {
+      const px = i * 2;
+      const f = freqs[i];
       let eqDb = volDb;
       for (const c of stages) eqDb += biquadDb(c, f, fs);
       let totalDb = eqDb;

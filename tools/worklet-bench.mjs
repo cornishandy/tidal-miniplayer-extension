@@ -4,8 +4,8 @@
 // synthetic sustained chord at about -12 dBFS. A block that takes longer than its own duration (128 / rate) cannot be
 // rendered in real time; Chrome then plays silence for it, which is heard as a click.
 // Rows: the shifter parked (0 st, its state whenever Pitch is at 0) and shifting (+2 st), the look-ahead limiter with
-// and without its true-peak option, the default-off alternatives, and two sums: the 1.5.12 set (shifter parked) and
-// everything working at once (shifter at +2 st, true-peak limiter).
+// and without its true-peak option, the default-off alternatives, the Bass guard pair (voice-leveler + bass-guard,
+// parked and active), and two sums: default chain (shifter & guard parked) and everything active at once.
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,17 +64,21 @@ for (const fs of rates) {
     ['band-leveler', bench(dyn['band-leveler'], fs, 1, {})],
     ['loudness-match', bench(dyn['loudness-match'], fs, 2, {})],
     ['lookahead-limiter', bench(dyn['lookahead-limiter'], fs, 1, {})],
-    ['lookahead-limiter (true peak)', bench(dyn['lookahead-limiter'], fs, 1, {}, { processorOptions: { truePeak: true } })]
+    ['lookahead-limiter (true peak)', bench(dyn['lookahead-limiter'], fs, 1, {}, { processorOptions: { truePeak: true } })],
+    ['voice-leveler (parked)', bench(dyn['voice-leveler'], fs, 1, { active: new Float32Array([0]) })],
+    ['voice-leveler (active)', bench(dyn['voice-leveler'], fs, 1, { active: new Float32Array([1]) })],
+    ['bass-guard (parked)', bench(dyn['bass-guard'], fs, 1, { active: new Float32Array([0]) })],
+    ['bass-guard (active)', bench(dyn['bass-guard'], fs, 1, { active: new Float32Array([1]) })]
   ];
   const sumOf = (names) => {
     const sum = new Float64Array(runs[0][1].length);
     for (const [name, t] of runs) if (names.includes(name)) for (let i = 0; i < sum.length; i++) sum[i] += t[i];
     return sum;
   };
-  const parkedSet = sumOf(['pitch-shifter (0 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter']);
-  const activeSet = sumOf(['pitch-shifter (+2 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter (true peak)']);
-  runs.push(['all four, same block', parkedSet]);
-  runs.push(['all four active (+2 st, true peak)', activeSet]);
+  const parkedSet = sumOf(['pitch-shifter (0 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter', 'voice-leveler (parked)', 'bass-guard (parked)']);
+  const activeSet = sumOf(['pitch-shifter (+2 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter (true peak)', 'voice-leveler (active)', 'bass-guard (active)']);
+  runs.push(['all six, default parked', parkedSet]);
+  runs.push(['all six active (+2 st, true peak, guard)', activeSet]);
   for (const [name, t] of runs) {
     const warm = Array.from(t.slice(Math.floor(t.length * 0.1))).sort((a, b) => a - b); // skip JIT warm-up
     const over = warm.filter((x) => x > budgetMs).length;

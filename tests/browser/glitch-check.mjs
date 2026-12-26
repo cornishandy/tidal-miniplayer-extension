@@ -6,22 +6,17 @@
 // (AudioContext.playoutStats: fallback frames). Each one is heard as a click.
 //
 // Usage: node browser/glitch-check.mjs <unpackedDir> [--seconds 20] [--scenarios a,b,c]
-import { chromium } from 'playwright-core';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSilent } from './silent.mjs';
+import { evalExtensionDoc, launchSilentContext, unpackedId } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const extDir = realpathSync(resolve(process.argv[2]));
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
 const SECONDS = +arg('--seconds', 20);
-const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-const unpackedId = (p) => [...createHash('sha256').update(p).digest('hex').slice(0, 32)].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
 const EXT_ID = unpackedId(extDir);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -63,31 +58,22 @@ const MEDIA_URL = `http://127.0.0.1:${server.address().port}/media.html`;
 
 const profile = mkdtempSync(join(tmpdir(), 'tme-glitch-'));
 const DEBUG_PORT = 9300 + Math.floor(Math.random() * 500);
-const context = await chromium.launchPersistentContext(profile, {
-  executablePath: CHROME, headless: true,
-  ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
-  args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--allowlisted-extension-id=${EXT_ID}`,
-    '--mute-audio', '--disable-audio-output', // --mute-audio alone left the offscreen engine audible on the user's DAC (2026-10-10); no output device at all now
-    '--enable-blink-features=AudioContextPlayoutStats', ...(process.argv.includes('--real-autoplay') ? [] : ['--autoplay-policy=no-user-gesture-required']), '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    '--no-proxy-server', // a system proxy would otherwise resolve names itself
-    '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter', `--remote-debugging-port=${DEBUG_PORT}`,
-    '--no-first-run', '--no-default-browser-check'],
+const context = await launchSilentContext(profile, {
+  extDir,
+  extraArgs: [
+    `--allowlisted-extension-id=${EXT_ID}`,
+    '--enable-blink-features=AudioContextPlayoutStats',
+    ...(process.argv.includes('--real-autoplay') ? [] : ['--autoplay-policy=no-user-gesture-required']),
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--no-first-run',
+    '--no-default-browser-check'
+  ],
   viewport: { width: 800, height: 600 }
 });
-assertSilent(profile);
 
-async function evalOffscreen(expression) {
-  const list = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
-  const t = list.find((x) => x.url === `chrome-extension://${EXT_ID}/offscreen.html`);
-  if (!t) return { missing: true };
-  const ws = new WebSocket(t.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  const reply = new Promise((r) => { ws.onmessage = (m) => r(JSON.parse(m.data)); });
-  ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-  const msg = await reply; ws.close();
-  if (msg.result?.exceptionDetails) return { error: msg.result.exceptionDetails.exception?.description || msg.result.exceptionDetails.text };
-  return { value: msg.result?.result?.value };
-}
+const evalOffscreen = (expression) => evalExtensionDoc(DEBUG_PORT, EXT_ID, 'offscreen.html', expression);
 
 const STATS = `(() => { const s = audioCtx && audioCtx.playoutStats; const tr = currentStream && currentStream.getAudioTracks()[0]; const ts = audioCtx ? audioCtx.getOutputTimestamp() : null; return { ts, now: performance.now(), ct: audioCtx && audioCtx.currentTime, track: tr ? tr.getSettings() : null, rate: audioCtx && audioCtx.sampleRate, base: audioCtx && audioCtx.baseLatency, out: audioCtx && audioCtx.outputLatency,
   stats: s ? { events: s.fallbackFramesEvents, fallbackMs: s.fallbackFramesDuration, totalMs: s.totalFramesDuration, avgLatMs: s.averageLatency, maxLatMs: s.maximumLatency } : null }; })()`;
@@ -227,6 +213,6 @@ try {
   console.error('glitch-check failed:', e?.stack || e);
 } finally {
   console.table(out);
-  console.log(`Chrome ${context.browser()?.version?.() || 'for Testing (chromium-1208)'}; ${SECONDS} s per scenario; extension ${extDir}`);
+  console.log(`Chrome ${context.browser()?.version?.() || 'for Testing'}; ${SECONDS} s per scenario; extension ${extDir}`);
   await context.close(); server.close(); rmSync(profile, { recursive: true, force: true });
 }

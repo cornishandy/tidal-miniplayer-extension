@@ -254,7 +254,6 @@ test('B1: successful playing seek from 0.2 s to zero is confirmed', async () => 
   const response = await result;
   const ui = screen();
   ui.run('handleJump(-15)'); ui.reply({success:response.status==='confirmed',...response});
-  console.log({assignments,actualTime:media.currentTime,response,hint:ui.hint.textContent});
   assert.equal(response.status, 'confirmed', 'the seek happened and normal playback resumed');
 });
 
@@ -267,7 +266,6 @@ test('B2: Next confirms a different resource with unchanged title and artist', a
   const response = await result;
   const ui = screen();
   ui.run('handleNext()'); ui.reply({success:response.status==='confirmed',...response});
-  console.log({trackId,calls:p.calls,response,hint:ui.hint.textContent});
   assert.equal(response.status, 'confirmed', 'Next loaded another track; same display text is valid');
 });
 
@@ -578,7 +576,8 @@ test('screen (1.5.13): with no media tab the header says so instead of "Connecti
   assert.equal(h.run('mediaTabMissing'), true);
   // A tab appears: shown as usual.
   h.run('refreshTrackInfo()');
-  h.replies[2].cb({ title: 'Song', artist: 'Artist', currentTime: 1, duration: 200 });
+  assert.equal(h.replies.length, 2, 'refreshTrackInfo sends GET_TRACK_INFO only, no redundant 1 Hz GET_STATE poll');
+  h.replies[1].cb({ title: 'Song', artist: 'Artist', currentTime: 1, duration: 200 });
   assert.equal(h.ctx.shown.title, 'Song');
   assert.equal(h.run('mediaTabMissing'), false);
   // An unreachable tab is not "no tab": the header is left alone.
@@ -607,7 +606,7 @@ test('meters (1.5.13): the figure shows the held value the bar shows, falling wi
   assert.equal(meters.match.val.textContent, '−3.0 dB');
   frame(0, 0); // the hit is over: bar and figure fall together
   assert.equal(meters.limiter.val.textContent, '−4.6 dB');
-  assert.equal(meters.limiter.bar.firstElementChild.style.width, `${(4.6 / 12 * 100).toFixed(1)}%`);
+  assert.equal(meters.limiter.bar.firstElementChild.style.transform, `scaleX(${(4.6 / 12).toFixed(3)})`);
   assert.equal(meters.match.val.textContent, '−1.6 dB', 'the match keeps its sign while it falls');
   for (let i = 0; i < 6; i++) frame(0, 0);
   assert.equal(meters.limiter.val.textContent, '0.0 dB');
@@ -766,4 +765,66 @@ test('a pending jump on the previous track cannot send Next on the new track', (
   p.run("currentTrackInfo = { ...currentTrackInfo, mediaSrc: 'second' }; handleJump(30)");
   assert.equal(p.calls[1].m.command.type, 'SEEK_AUDIO');
   assert.equal(p.calls[1].m.command.time, 35);
+});
+
+test('slider keyboard neutral shortcut ignores Cmd/Ctrl/Alt modifiers and key repeat', () => {
+  let sent = [];
+  let keydownFn = null;
+  const valEl = { textContent: '+5.0 dB', ondblclick: null };
+  const sliderEl = {
+    id: 'slider-bass',
+    value: '5',
+    addEventListener(type, fn) { if (type === 'keydown') keydownFn = fn; }
+  };
+  const ctx = vm.createContext({
+    presetOpsInFlight: 0,
+    currentMovieMode: false,
+    sliderPitch: {},
+    sendAudioParamUpdate: (delta) => sent.push(delta),
+    notifyPitchLocked: () => {}
+  });
+  vm.runInContext(between(popup, 'function setupValueToggle(', 'setupValueToggle(valBass'), ctx);
+  ctx.setupValueToggle(valEl, sliderEl, 0, (v) => `${v} dB`);
+  for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { repeat: true }]) {
+    let prevented = false;
+    keydownFn({ key: '0', ...mod, preventDefault() { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(sliderEl.value, '5');
+    assert.equal(sent.length, 0);
+  }
+  let prevented = false;
+  keydownFn({ key: '0', metaKey: false, ctrlKey: false, altKey: false, repeat: false, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(Number(sliderEl.value), 0);
+  assert.deepEqual(structuredClone(sent), [{ bass: 0 }]);
+});
+
+test('two consecutive failed GET_AUDIO_FRAME reads trigger reconcileAudioState so dead offscreen clears ON state', () => {
+  let reconciled = 0;
+  let clearedFrames = 0;
+  let pendingCb = null;
+  const ctx = vm.createContext({
+    isCapturingActive: true,
+    document: { hidden: false },
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage(msg, cb) { pendingCb = cb; }
+      }
+    },
+    physics: { setFrame(f) { if (f === null) clearedFrames++; } },
+    updateMeters() {},
+    updateBandCuts() {},
+    reconcileAudioState() { reconciled++; },
+    setInterval() { return 1; },
+    clearInterval() {}
+  });
+  vm.runInContext(between(popup, 'let frameTimer = null;', '// ---------- Dynamics meters ----------'), ctx);
+  ctx.requestAudioFrame();
+  pendingCb(null);
+  assert.equal(reconciled, 0, 'single transient miss does not reconcile yet');
+  ctx.requestAudioFrame();
+  pendingCb({ isCapturing: false });
+  assert.equal(reconciled, 1, 'two consecutive misses trigger reconcileAudioState');
+  assert.equal(clearedFrames, 2);
 });

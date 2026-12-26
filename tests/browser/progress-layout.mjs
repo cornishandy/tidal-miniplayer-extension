@@ -1,19 +1,25 @@
 // Focused layout regression: real action popup, then responsive panel/fallback documents.
-// Usage: CHROME_BIN=/path/to/chrome node tests/browser/progress-layout.mjs <scratch-extension> <evidence-dir>
+// Usage: node tests/browser/progress-layout.mjs <scratch-extension> [evidence-dir]
 // Uses a disposable profile, synthetic metadata, blocked networking and disabled audio.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import {createHash} from 'node:crypto';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
-import {spawn} from 'node:child_process';
-if (!process.argv[2] || !process.argv[3]) throw Error('Expected scratch-extension and evidence-dir');
-const out=path.resolve(process.argv[3]);
-fs.mkdirSync(out,{recursive:true});
-const ext=fs.realpathSync(process.argv[2]);
-const extId=[...createHash('sha256').update(ext).digest('hex').slice(0,32)].map(c=>String.fromCharCode(97+parseInt(c,16))).join('');
-const profile=fs.mkdtempSync(path.join(out,'profile-'));
-const chrome=process.env.CHROME_BIN || path.join(process.env.HOME, 'Library/Caches/ms-playwright/chromium-1248/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-const browser=spawn(chrome,['--headless=new','--remote-debugging-port=0',`--user-data-dir=${profile}`,`--disable-extensions-except=${ext}`,`--load-extension=${ext}`,'--mute-audio','--disable-audio-output','--disable-background-networking','--disable-component-update','--disable-sync','--no-first-run','--no-default-browser-check','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND','about:blank'],{stdio:['ignore','ignore','pipe']});
+import { spawn } from 'node:child_process';
+import { assertSilent, defaultResultsDir, findChrome, silentLaunchArgs, unpackedId } from './lib.mjs';
+
+if (!process.argv[2]) throw Error('Expected scratch-extension [evidence-dir]');
+const out = process.argv[3] ? path.resolve(process.argv[3]) : defaultResultsDir('progress-layout');
+fs.mkdirSync(out, { recursive: true });
+const ext = fs.realpathSync(process.argv[2]);
+const extId = unpackedId(ext);
+const profile = fs.mkdtempSync(path.join(tmpdir(), 'tme-progress-layout-'));
+const chrome = findChrome();
+const browser = spawn(chrome, silentLaunchArgs(ext, [
+  '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+  '--disable-background-networking', '--disable-component-update', '--disable-sync',
+  '--no-first-run', '--no-default-browser-check', 'about:blank'
+]), { stdio: ['ignore', 'ignore', 'pipe'] });
 let ws,seq=0;const pending=new Map();const log={};
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 function call(method,params={},sessionId){return new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params,...sessionId?{sessionId}:{}}));setTimeout(()=>{if(pending.delete(id))reject(Error('timeout '+method));},10000).unref();});}
@@ -21,6 +27,7 @@ async function ev(session,expression){const r=await call('Runtime.evaluate',{exp
 async function attach(id){return (await call('Target.attachToTarget',{targetId:id,flatten:true})).sessionId;}
 try{
  const endpoint=await new Promise((res,rej)=>{let s='';browser.stderr.on('data',b=>{s+=b;let m=s.match(/DevTools listening on (ws:\/\/[^\s]+)/);if(m)res(m[1]);});browser.on('exit',c=>rej(Error('Chrome exit '+c)));setTimeout(()=>rej(Error('Chrome timeout')),15000).unref();});
+ assertSilent(profile);
  ws=new WebSocket(endpoint);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j});ws.onmessage=e=>{let m=JSON.parse(e.data);if(m.id){let p=pending.get(m.id);pending.delete(m.id);m.error?p?.reject(Error(JSON.stringify(m.error))):p?.resolve(m.result);}};
  await delay(1200);log.initial=await call('Target.getTargets');
  const worker=log.initial.targetInfos.find(t=>t.type==='service_worker'&&t.url===`chrome-extension://${extId}/background.js`);if(!worker)throw Error('No extension worker');

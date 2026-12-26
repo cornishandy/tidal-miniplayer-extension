@@ -4,12 +4,23 @@
 // Usage: node tools/build.mjs [outDir]   (default: build/unpacked)
 import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const rootReal = realpathSync(root);
 const outDir = resolve(root, process.argv[2] || 'build/unpacked');
+
+// Refuse to wipe the repo root, any ancestor of the repo root (incl. ~ or /), or the system tmpdir itself.
+const outReal = existsSync(outDir) ? realpathSync(outDir) : outDir;
+const relToRoot = relative(outReal, rootReal);
+const isRootOrAncestor = relToRoot === '' || (!relToRoot.startsWith('..') && !isAbsolute(relToRoot));
+if (isRootOrAncestor || outReal === tmpdir() || outReal === realpathSync(tmpdir())) {
+  console.error(`Refusing to write/remove unsafe outDir: ${outDir}`);
+  process.exit(1);
+}
 
 // Runtime files only. Docs, tests and tooling are never shipped.
 const RUNTIME = [
@@ -33,6 +44,7 @@ const RUNTIME = [
 
 function listFiles(dir) {
   return readdirSync(dir).flatMap((name) => {
+    if (name === '.DS_Store') return [];
     const p = join(dir, name);
     return statSync(p).isDirectory() ? listFiles(p) : [p];
   });
@@ -46,11 +58,18 @@ function git(cmd) {
   try { return execSync(`git ${cmd}`, { cwd: root, encoding: 'utf8' }).trim(); } catch { return null; }
 }
 
-// Validate that every file the manifest references exists.
+const stripQuery = (p) => (typeof p === 'string' ? p.split(/[?#]/)[0] : p);
+const inRuntime = (f) => {
+  const norm = f.replace(/^\.\//, '');
+  return RUNTIME.includes(norm) || RUNTIME.some((entry) => norm.startsWith(entry + '/'));
+};
+
+// Validate that every file the manifest references exists and ships.
 const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
 const required = [
   manifest.background?.service_worker,
-  manifest.action?.default_popup,
+  stripQuery(manifest.action?.default_popup),
+  stripQuery(manifest.side_panel?.default_path),
   ...Object.values(manifest.icons || {}),
   ...Object.values(manifest.action?.default_icon || {}),
   ...(manifest.content_scripts || []).flatMap((c) => [...(c.js || []), ...(c.css || [])])
@@ -61,12 +80,44 @@ if (missing.length) {
   console.error(`Manifest references missing files: ${missing.join(', ')}`);
   process.exit(1);
 }
+const missingFromRuntime = required.filter((f) => !inRuntime(f));
+if (missingFromRuntime.length) {
+  console.error(`Manifest references files not in RUNTIME: ${missingFromRuntime.join(', ')}`);
+  process.exit(1);
+}
 const missingExposed = exposed.filter((f) => !existsSync(join(root, f)));
 if (missingExposed.length) console.warn(`WARNING: web_accessible_resources lists missing files: ${missingExposed.join(', ')}`);
 
+// Validate every local <script src> and <link href> in popup.html and offscreen.html exists and is in RUNTIME.
+for (const htmlFile of ['popup.html', 'offscreen.html']) {
+  const html = readFileSync(join(root, htmlFile), 'utf8');
+  const refs = [
+    ...[...html.matchAll(/<script\b[^>]*\bsrc=['"]([^'"]+)['"]/gi)].map((m) => m[1]),
+    ...[...html.matchAll(/<link\b[^>]*\bhref=['"]([^'"]+)['"]/gi)].map((m) => m[1])
+  ]
+    .filter((ref) => !/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref))
+    .map((ref) => stripQuery(ref).replace(/^\.\//, ''))
+    .filter(Boolean);
+  for (const ref of refs) {
+    if (!existsSync(join(root, ref))) {
+      console.error(`${htmlFile} references missing asset: ${ref}`);
+      process.exit(1);
+    }
+    if (!inRuntime(ref)) {
+      console.error(`${htmlFile} references local asset not in RUNTIME: ${ref}`);
+      process.exit(1);
+    }
+  }
+}
+
 if (existsSync(outDir)) rmSync(outDir, { recursive: true });
 mkdirSync(outDir, { recursive: true });
-for (const entry of RUNTIME) cpSync(join(root, entry), join(outDir, entry), { recursive: true });
+for (const entry of RUNTIME) {
+  cpSync(join(root, entry), join(outDir, entry), {
+    recursive: true,
+    filter: (src) => basename(src) !== '.DS_Store'
+  });
+}
 
 const files = {};
 for (const f of listFiles(outDir).sort()) files[relative(outDir, f)] = sha256(f);

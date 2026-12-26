@@ -25,15 +25,13 @@
 //        [--sessions 2] [--film-seconds 16] [--stall-ms 60] [--raw]
 // Plans: matrix = every mode x chain x rate per capture start; starts = one short 1x cell per capture start (how much
 // the delay differs from start to start); stall = the delay before and after the audio thread is held up once.
-import { chromium } from 'playwright-core';
-import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { loadavg, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertSilent } from './silent.mjs';
+import { defaultResultsDir, evalExtensionDoc, launchSilentContext, unpackedId } from './lib.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = realpathSync(resolve(here, '../..'));
@@ -54,12 +52,9 @@ const SESSIONS = +arg('--sessions', PLAN === 'starts' ? 8 : 2);
 const FILM_SECONDS = +arg('--film-seconds', PLAN === 'starts' ? 7 : 16);
 const SETTLE_MS = +arg('--settle-ms', 1500);
 const STALL_MS = +arg('--stall-ms', 60);
-const outDir = join(here, '../results', label);
+const outDir = defaultResultsDir(label);
 mkdirSync(outDir, { recursive: true });
 const FFMPEG = process.env.FFMPEG_BIN || '/opt/homebrew/bin/ffmpeg';
-const CHROME = process.env.CHROME_BIN || join(process.env.HOME,
-  'Library/Caches/ms-playwright/chromium-1208/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-const unpackedId = (p) => [...createHash('sha256').update(p).digest('hex').slice(0, 32)].map((c) => String.fromCharCode(97 + parseInt(c, 16))).join('');
 const EXT_ID = unpackedId(extDir);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // A busy Mac can leave the test browser not answering (seen once: the browser process sat at 0 % CPU mid-cell).
@@ -236,32 +231,22 @@ const PAGE_URL = `http://127.0.0.1:${server.address().port}/av-sync.html`;
 // ---------- browser ----------
 const profile = mkdtempSync(join(tmpdir(), 'tme-avsync-'));
 const DEBUG_PORT = 9300 + Math.floor(Math.random() * 500);
-const context = await chromium.launchPersistentContext(profile, {
-  executablePath: CHROME, headless: true,
-  ignoreDefaultArgs: ['--disable-extensions', '--mute-audio'],
-  args: [`--disable-extensions-except=${extDir}`, `--load-extension=${extDir}`, `--allowlisted-extension-id=${EXT_ID}`,
-    '--disable-audio-output', // no output device at all; --mute-audio would also silence what tab capture hears (silent.mjs)
-    '--enable-blink-features=AudioContextPlayoutStats', '--autoplay-policy=no-user-gesture-required', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
-    '--no-proxy-server', // a system proxy would otherwise resolve names itself
-    '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter', `--remote-debugging-port=${DEBUG_PORT}`,
-    '--no-first-run', '--no-default-browser-check'],
+const context = await launchSilentContext(profile, {
+  extDir,
+  extraArgs: [
+    `--allowlisted-extension-id=${EXT_ID}`,
+    '--enable-blink-features=AudioContextPlayoutStats',
+    '--autoplay-policy=no-user-gesture-required',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--disable-features=HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,MediaRouter',
+    `--remote-debugging-port=${DEBUG_PORT}`,
+    '--no-first-run',
+    '--no-default-browser-check'
+  ],
   viewport: { width: 800, height: 600 }
 });
-assertSilent(profile);
 
-const evalOffscreen = (expression) => within(40000, 'engine document', evalOffscreenRaw(expression));
-async function evalOffscreenRaw(expression) {
-  const list = await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`)).json();
-  const t = list.find((x) => x.url === `chrome-extension://${EXT_ID}/offscreen.html`);
-  if (!t) return { missing: true };
-  const ws = new WebSocket(t.webSocketDebuggerUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-  const reply = new Promise((r) => { ws.onmessage = (m) => r(JSON.parse(m.data)); });
-  ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
-  const msg = await reply; ws.close();
-  if (msg.result?.exceptionDetails) return { error: msg.result.exceptionDetails.exception?.description || msg.result.exceptionDetails.text };
-  return { value: msg.result?.result?.value };
-}
+const evalOffscreen = (expression) => within(40000, 'engine document', evalExtensionDoc(DEBUG_PORT, EXT_ID, 'offscreen.html', expression));
 
 // Test-only additions to the running engine document (nothing is changed in the extension's files): two taps that
 // only listen, a silent sink so Chrome keeps them running, and a 20 ms reading of getOutputTimestamp.
@@ -449,7 +434,7 @@ try {
 } finally {
   result.finishedAt = new Date().toISOString();
   writeFileSync(join(outDir, 'av-sync.json'), JSON.stringify(result, null, 1));
-  console.log(`results: tests/results/${label}/av-sync.json`);
+  console.log(`results: ${join(outDir, 'av-sync.json')}`);
   // Close, and if the browser does not answer, end it by its own temporary profile path (no other process has that path).
   const closed = await Promise.race([context.close().then(() => true, () => true), sleep(20000).then(() => false)]);
   if (!closed) spawnSync('pkill', ['-9', '-f', profile]);
