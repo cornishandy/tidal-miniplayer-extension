@@ -385,6 +385,9 @@ function spectrumPoints(analyser) {
 // What each dynamics stage is doing right now, for the meters: reductions in dB (0 = resting), the match trim signed.
 function dynamicsFrame() {
   const dyn = effectiveDynamics();
+  if (currentParams.bypass === true) {
+    return { modes: dyn, available: !dynError, error: dynError, leveler: 0, match: 0, limiter: 0, ceiling: 0, peakIn: 0 };
+  }
   const compOff = bypassState().comp;
   const r1 = (v) => Math.round(v * 10) / 10;
   const leveler = compOff ? 0 : dyn.bassGuard ? dynMeters.guard : dyn.leveler === 'bass' ? dynMeters.band : Math.max(0, -(autoBalanceComp ? autoBalanceComp.reduction : 0));

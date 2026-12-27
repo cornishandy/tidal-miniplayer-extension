@@ -355,6 +355,7 @@ const MATCH_SPAN_DB = MATCH_MAX_DB - MATCH_MIN_DB; // 20 dB; unity 0 dB sits at 
 const METER_FALL_PER_FRAME = 1.4;
 
 function isMeterStageOff(key) {
+  if (typeof currentParams !== 'undefined' && currentParams.bypass) return true;
   if (key === 'comp') return typeof bandOff !== 'undefined' && !!bandOff.comp;
   if (key === 'match') return typeof dynamics !== 'undefined' && !dynamics.match;
   return false;
@@ -1621,6 +1622,11 @@ function noteAccepted(res) {
   const rev = replyRev(res);
   if (rev == null || rev < viewRev) return;
   viewRev = rev;
+  // This screen's own accepted slider/mode edit keeps its open inline bar current so a rapid
+  // edit-then-Reset/Save never becomes a silent no-op; external changes still invalidate via paintPresetSnapshot.
+  if (inlineBarMode && (inlineBarTarget == null || inlineBarTarget === currentPresetName)) {
+    inlineBarRev = rev;
+  }
 }
 
 function refreshPresetCache(snap) {
@@ -1701,7 +1707,7 @@ function paintPresetSnapshot(snap) {
   viewRev = rev;
   authoritativePresetPaint = true;
   const name = snap.currentPreset || currentPresetName;
-  if (inlineBarMode === 'confirm' && (revAdvanced || (inlineBarTarget != null && name !== inlineBarTarget))) {
+  if (inlineBarMode && (revAdvanced || (inlineBarTarget != null && name !== inlineBarTarget))) {
     closePresetInlineBar({ restoreFocus: false });
   }
   currentPresetName = name;
@@ -1719,6 +1725,7 @@ function paintPresetSnapshot(snap) {
   switchBaseline = presetHasSavedSwitches(selected) ? normaliseDyn(selected.dynamics) : null;
   checkPresetModificationState();
   physics.updateState(currentParams, isCapturingActive);
+  if (typeof updateMeters === 'function') updateMeters(isCapturingActive ? (physics.frame?.dyn || null) : null);
   return true;
 }
 
@@ -1888,7 +1895,7 @@ if (presetInlineConfirm) {
   presetInlineConfirm.onclick = () => {
     const fn = inlineBarAction;
     if (!fn) { closePresetInlineBar(); return; }
-    if (inlineBarMode === 'confirm' && (viewRev !== inlineBarRev || (inlineBarTarget != null && currentPresetName !== inlineBarTarget))) {
+    if (inlineBarMode && (viewRev !== inlineBarRev || (inlineBarTarget != null && currentPresetName !== inlineBarTarget))) {
       closePresetInlineBar({ restoreFocus: false });
       return;
     }
@@ -1947,6 +1954,7 @@ btnSavePreset.onclick = () => {
     defaultValue: defaultName,
     confirmLabel: 'Save',
     trigger: btnSavePreset,
+    target: currentPresetName,
     onConfirm: (rawName) => {
       const trimmed = String(rawName || '').trim();
       if (!trimmed) {

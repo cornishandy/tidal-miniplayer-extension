@@ -2445,4 +2445,55 @@ test('Local Signal card reports Flat (Bypass) and per-band bypasses honestly', a
   p.tag('comp');
   await p.idle();
   assert.doesNotMatch(p.get('sig-modes').textContent, /Slow release/, 'bypassed AUTO mode is not reported as active');
+
+  // 2B: during global Flat (Bypass), all dynamics meters (including held MATCH trim) read "off" while preserving saved switches.
+  p.select('Flat (Bypass)');
+  await p.idle();
+  if (!bg.local.dynamics.match) { p.tag('match'); await p.idle(); }
+  assert.equal(bg.local.dynamics.match, true, 'saved MATCH switch stays enabled');
+  p.run('updateMeters({ leveler: 3.2, match: -6.0, limiter: 2.1, ceiling: 0.8, available: true })');
+  for (const k of ['comp', 'match', 'limiter', 'ceiling']) {
+    assert.equal(p.get('val-' + k).textContent, 'off', `Flat (Bypass) shows "off" on ${k} meter`);
+    assert.equal(p.get('meter-' + k).getAttribute('aria-valuetext'), 'off');
+  }
+});
+
+test('R-07 stale inline Save invalidates on external state change while in-flight local edits still allow Reset', async () => {
+  // Case 1 (Astra R2): Save opens on A, another window saves "A (New)" and picks B; refocus must invalidate Save.
+  const bg = await seedSurfaces();
+  const p = openPopup(bg, '?panel=1');
+  const q = openPopup(bg);
+  await p.idle();
+  await q.idle();
+
+  p.get('btn-save-preset').onclick();
+  assert.equal(p.get('preset-inline-bar').hidden, false);
+  q.save('A (New)');
+  await q.idle();
+  assert.equal(bg.local.presets['A (New)'].bass, 1);
+  q.select('B');
+  await q.idle();
+
+  p.focus();
+  await p.idle();
+  assert.equal(p.get('preset-inline-bar').hidden, true, 'external rev change closes stale Save inline bar');
+  p.get('preset-inline-confirm').onclick();
+  await p.idle();
+  assert.equal(bg.local.presets['A (New)'].bass, 1, 'stale Save confirm cannot overwrite another window preset with B');
+
+  // Case 2 (Neon R2): local in-flight EDIT_PARAMS completing while Reset bar is open does not silently cancel Confirm.
+  const bg2 = await seedSurfaces();
+  const r = openPopup(bg2);
+  await r.idle();
+  r.held.add('EDIT_PARAMS');
+  r.slider('bass', 10);
+  r.get('btn-reset-defaults').onclick();
+  assert.equal(r.get('preset-inline-bar').hidden, false);
+  for (let i = 0; i < 10 && !r.replies.some((x) => x.type === 'EDIT_PARAMS'); i++) await new Promise((x) => setImmediate(x));
+  r.release('EDIT_PARAMS');
+  await r.idle();
+  assert.equal(r.get('preset-inline-bar').hidden, false, 'own accepted edit keeps Reset confirmation open');
+  r.get('preset-inline-confirm').onclick();
+  await r.idle();
+  assert.equal(bg2.local.currentParams.bass, 1, 'first-click Reset succeeds after in-flight local edit');
 });
