@@ -240,9 +240,12 @@ class PhysicsView {
       next = 'waiting for audio…';
     } else {
       const s = this.spectrumSummary(this.frame);
+      const bypassed = (this.frame && typeof this.frame.bypass === 'boolean')
+        ? this.frame.bypass
+        : !!(this.params && this.params.bypass);
       if (!s) {
         next = 'waiting for audio…';
-      } else if ((this.frame && this.frame.bypass) || (this.params && this.params.bypass)) {
+      } else if (bypassed) {
         next = s.silent ? `${s.rateLabel} · bypass · silent`
           : `${s.rateLabel} · bypass · ${fmtDb(s.outDb)} dB`;
       } else {

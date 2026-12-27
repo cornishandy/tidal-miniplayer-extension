@@ -2497,3 +2497,49 @@ test('R-07 stale inline Save invalidates on external state change while in-fligh
   await r.idle();
   assert.equal(bg2.local.currentParams.bass, 1, 'first-click Reset succeeds after in-flight local edit');
 });
+
+test('unfocused side panel follows authoritative frame.bypass and dyn.modes in both directions', async () => {
+  const bg = await seedSurfaces();
+  const p = openPopup(bg, '?panel=1');
+  await p.idle();
+  p.select('Flat (Bypass)');
+  await p.idle();
+
+  // Another window switches from Flat (Bypass) to active preset A while panel stays unfocused.
+  const q = openPopup(bg);
+  await q.idle();
+  q.select('A');
+  await q.idle();
+
+  const origSend = p.sandbox.chrome.runtime.sendMessage;
+  p.sandbox.chrome.runtime.sendMessage = (msg, cb) => {
+    if (msg?.type === 'GET_AUDIO_FRAME') {
+      cb({ isCapturing: true, sampleRate: 48000, bypass: false, dyn: { match: -6, limiter: 5 } });
+      return;
+    }
+    return origSend(msg, cb);
+  };
+  p.run('isCapturingActive = true; requestAudioFrame()');
+  assert.notEqual(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)', 'live frame.bypass=false clears stale Bypassed label');
+  assert.equal(p.get('val-match').textContent, '−6.0 dB', 'live frame.bypass=false restores live MATCH meter');
+  assert.equal(p.get('val-limiter').textContent, '−5.0 dB', 'live frame.bypass=false restores live limiter meter');
+
+  // Reverse direction: unfocused panel shows active preset A, another window picks Flat (Bypass).
+  p.sandbox.chrome.runtime.sendMessage = origSend;
+  p.focus();
+  await p.idle();
+  assert.equal(p.state().name, 'A');
+  q.select('Flat (Bypass)');
+  await q.idle();
+
+  p.sandbox.chrome.runtime.sendMessage = (msg, cb) => {
+    if (msg?.type === 'GET_AUDIO_FRAME') {
+      cb({ isCapturing: true, sampleRate: 48000, bypass: true, dyn: { leveler: 0, match: 0, limiter: 0, ceiling: 0 } });
+      return;
+    }
+    return origSend(msg, cb);
+  };
+  p.run('isCapturingActive = true; requestAudioFrame()');
+  assert.equal(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)', 'live frame.bypass=true immediately reports Bypassed');
+  assert.equal(p.get('val-match').textContent, 'off', 'live frame.bypass=true immediately marks MATCH off');
+});

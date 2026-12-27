@@ -322,7 +322,8 @@ function requestAudioFrame() {
     }
     consecutiveFrameMisses = 0;
     physics.setFrame(res);
-    updateMeters(res.dyn || null);
+    const frameBypass = typeof res.bypass === 'boolean' ? res.bypass : null;
+    updateMeters(res.dyn || null, frameBypass);
     updateBandCuts(res);
     if (typeof updateLocalSignalCard === 'function') updateLocalSignalCard(res);
   });
@@ -354,10 +355,16 @@ const MATCH_MAX_DB = 6;
 const MATCH_SPAN_DB = MATCH_MAX_DB - MATCH_MIN_DB; // 20 dB; unity 0 dB sits at 70%
 const METER_FALL_PER_FRAME = 1.4;
 
-function isMeterStageOff(key) {
-  if (typeof currentParams !== 'undefined' && currentParams.bypass) return true;
+function isMeterStageOff(key, frameBypass = null, frameModes = null) {
+  const bypassed = typeof frameBypass === 'boolean'
+    ? frameBypass
+    : (typeof currentParams !== 'undefined' && !!currentParams.bypass);
+  if (bypassed) return true;
   if (key === 'comp') return typeof bandOff !== 'undefined' && !!bandOff.comp;
-  if (key === 'match') return typeof dynamics !== 'undefined' && !dynamics.match;
+  if (key === 'match') {
+    if (frameModes && typeof frameModes.match === 'boolean') return !frameModes.match;
+    return typeof dynamics !== 'undefined' && !dynamics.match;
+  }
   return false;
 }
 
@@ -380,10 +387,11 @@ function paintMeterResting(key, m, label) {
   m.val.classList.add('idle');
 }
 
-function updateMeters(dyn) {
+function updateMeters(dyn, frameBypass = null) {
+  const frameModes = dyn && typeof dyn.modes === 'object' ? dyn.modes : null;
   for (const [key, m] of Object.entries(meters)) {
     if (!m.bar || !m.val) continue;
-    if (isMeterStageOff(key)) {
+    if (isMeterStageOff(key, frameBypass, frameModes)) {
       paintMeterResting(key, m, 'off');
       continue;
     }
@@ -514,10 +522,12 @@ function setSigField(key, text) {
   el.textContent = text;
 }
 
-function describeActiveModes() {
+function describeActiveModes(frameBypass = null, frameModes = null) {
   const p = getParamsFromUI();
-  if (p.bypass) return 'Bypassed (direct pass-through)';
+  const bypassed = typeof frameBypass === 'boolean' ? frameBypass : !!p.bypass;
+  if (bypassed) return 'Bypassed (direct pass-through)';
   const off = typeof bandOff !== 'undefined' ? bandOff : {};
+  const d = frameModes || dynamics;
   const active = [];
   if (!off.hpf && p.hpfSlope === 24) active.push('Steep HPF');
   if (!off.bass) {
@@ -525,20 +535,22 @@ function describeActiveModes() {
     else if (p.bassShape === 'deep') active.push('Deep Bass');
   }
   if (!off.comp) {
-    if (dynamics.bassGuard) active.push('Bass guard');
-    else if (dynamics.leveler === 'slow') active.push('Slow release');
-    else if (dynamics.leveler === 'bass') active.push('Bass only');
+    if (d.bassGuard) active.push('Bass guard');
+    else if (d.leveler === 'slow') active.push('Slow release');
+    else if (d.leveler === 'bass') active.push('Bass only');
   }
-  if (dynamics.match) active.push('MATCH on');
-  if (dynamics.limiter === 'lookahead') active.push('Look-ahead');
-  if (dynamics.ceiling === 'warm') active.push('Warm ceiling');
+  if (d.match) active.push('MATCH on');
+  if (d.limiter === 'lookahead') active.push('Look-ahead');
+  if (d.ceiling === 'warm') active.push('Warm ceiling');
   return active.length ? active.join(' · ') : '1.4.0 defaults';
 }
 
 function updateLocalSignalCard(frame = physics.frame) {
   if (!sigEls.pill) return;
   const sum = frame && typeof physics.spectrumSummary === 'function' ? physics.spectrumSummary(frame) : null;
-  const isBypassed = !!(frame && frame.bypass) || !!currentParams.bypass;
+  const frameBypass = (frame && typeof frame.bypass === 'boolean') ? frame.bypass : null;
+  const frameModes = (frame && frame.dyn && typeof frame.dyn.modes === 'object') ? frame.dyn.modes : null;
+  const isBypassed = frameBypass !== null ? frameBypass : !!currentParams.bypass;
   setSigField('pill', isCapturingActive ? 'Zero network · Live' : 'Zero network · Standby');
   setSigField('engine', isCapturingActive
     ? `${sum ? sum.rateLabel : `${+(physics.sampleRate / 1000).toFixed(1)} kHz`} · Stereo · ${isBypassed ? 'Bypassed' : 'Active'}`
@@ -554,7 +566,7 @@ function updateLocalSignalCard(frame = physics.frame) {
       ? `bypass · ${fmtDb(sum.outDb)} dB`
       : `in ${fmtDb(sum.inDb)} → out ${fmtDb(sum.outDb)} dB`);
   }
-  setSigField('modes', describeActiveModes());
+  setSigField('modes', describeActiveModes(frameBypass, frameModes));
   const isFactory = factoryPresetNames.includes(currentPresetName);
   const hasSwitches = presetHasSavedSwitches(presets[currentPresetName]);
   const scope = (!isFactory && hasSwitches) ? 'EQ + switches' : 'EQ only';
