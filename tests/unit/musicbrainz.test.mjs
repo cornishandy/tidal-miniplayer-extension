@@ -401,6 +401,33 @@ test('album: single artist name cannot falsely match a two-artist credit split o
   );
 });
 
+test('album: search beyond page one, reject late ambiguity and repeated or unbounded pages', async () => {
+  const { MusicBrainz } = loadLibrary();
+  const track = { title: 'Drift', artist: 'Mira Kestrel', album: 'Drift', duration: 200 };
+  const base = { title: track.title, length: 200000, 'artist-credit': [credit(track.artist, ID.artist1)] };
+  const release = (id, group, type) => ({ id, title: track.album, status: 'Official',
+    'release-group': { id: group, title: track.album, 'primary-type': type } });
+  const lp = release(ID.rel1, ID.rg1, 'Album');
+  const single = release(ID.rel2, ID.rg2, 'Single');
+  const first = Array.from({ length: 100 }, (_, i) => ({ title: 'Alternative ' + i }));
+  const last = { ...base, releases: [lp] };
+  const setup = (count, secondOffset) => makeMockRequest((path, params) => {
+    if (path === 'recording') return params.offset === undefined
+      ? { count, offset: 0, recordings: first }
+      : { count, offset: secondOffset, recordings: [last] };
+    assert.equal(path, 'release/' + ID.rel1);
+    return { ...lp, media: [{ tracks: [base] }] };
+  });
+  const complete = setup(101, 100);
+  assert.equal((await MusicBrainz.album(track, complete.request)).groupId, ID.rg1);
+  assert.equal(complete.calls[1].params.offset, 100);
+  first[0] = { ...base, releases: [single] };
+  for (const [mock, calls] of [[setup(101, 100), 2], [setup(101, 0), 2], [setup(301, 100), 1]]) {
+    assert.equal(await MusicBrainz.album(track, mock.request), null);
+    assert.equal(mock.calls.length, calls);
+  }
+});
+
 test('album: rejects truncated search results, truncated recording releases, and truncated release tracklists', async () => {
   const { MusicBrainz } = loadLibrary();
 
@@ -779,6 +806,22 @@ test('album: rejects >3s duration drift, album mismatch, variant title, and matc
   ]);
 });
 
+test('career: bound ages by lifespan, suppress them if a death date is unknown', async () => {
+  const { MusicBrainz } = loadLibrary();
+  for (const [life, birthYear, deathYear] of [
+    [{ ended: false, end: null }, 1958, null],
+    [{ ended: true, end: '2008-03-18' }, 1958, 2008],
+    [{ end: '2014' }, 1958, 2014],
+    [{ ended: true }, null, null],
+    [{ end: 'unknown' }, null, null]
+  ]) {
+    const result = await MusicBrainz.career(ID.artist1, async path => path.startsWith('artist/')
+      ? { type: 'Person', 'life-span': { begin: '1958', ...life } }
+      : { 'release-group-count': 0, 'release-groups': [] });
+    assert.deepEqual(plain(result), { birthYear, deathYear, groups: [] });
+  }
+});
+
 test('career: empty discography, Person without life-span, and null artist/malformed page handling', async () => {
   const { MusicBrainz } = loadLibrary();
 
@@ -786,7 +829,7 @@ test('career: empty discography, Person without life-span, and null artist/malfo
     if (path === `artist/${ID.artist1}`) return { id: ID.artist1, type: 'Person' };
     return { 'release-group-count': 0, 'release-group-offset': 0, 'release-groups': [] };
   });
-  assert.deepEqual(plain(await MusicBrainz.career(ID.artist1, emptyMock.request)), { birthYear: null, groups: [] });
+  assert.deepEqual(plain(await MusicBrainz.career(ID.artist1, emptyMock.request)), { birthYear: null, deathYear: null, groups: [] });
 
   const nullArtist = makeMockRequest(() => null);
   assert.equal(await MusicBrainz.career(ID.artist1, nullArtist.request), null);

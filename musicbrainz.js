@@ -11,6 +11,7 @@
   const ARTIST_SEP_RE = /[,;&\u00d7]|\s+[/+]\s+|\s+(?:and|feat\.?|featuring|ft\.?|with|vs\.?)\s+/i;
 
   const SEARCH_LIMIT = 100;
+  const MAX_SEARCH_PAGES = 3;
   const PAGE_LIMIT = 100;
   const MAX_RELEASE_CHECKS = 3;
   const MAX_CAREER_PAGES = 50;
@@ -309,6 +310,26 @@
     };
   }
 
+  // A broad search can fill a page with unrelated recordings. Check the
+  // remaining pages before inferring uniqueness. Never match a partial set.
+  async function searchRecordings(query, request) {
+    const hits = [];
+    let total;
+    do {
+      const params = { query, limit: SEARCH_LIMIT };
+      if (hits.length) params.offset = hits.length;
+      const page = await request('recording', params);
+      if (!Array.isArray(page?.recordings) || Number(page.offset ?? 0) !== hits.length) return null;
+      const count = page.count ?? page.recordings.length;
+      if (!Number.isInteger(count) || count < 0 || count > SEARCH_LIMIT * MAX_SEARCH_PAGES) return null;
+      if (total !== undefined && count !== total) return null;
+      total = count;
+      if (page.recordings.length !== Math.min(SEARCH_LIMIT, total - hits.length)) return null;
+      hits.push(...page.recordings);
+    } while (hits.length < total);
+    return hits;
+  }
+
   async function album(track, request) {
     if (typeof request !== 'function') throw new TypeError('request must be a function');
     if (!track || typeof track !== 'object') return null;
@@ -326,19 +347,14 @@
     if (typeof duration !== 'number' || !Number.isFinite(duration) || duration <= 0) return null;
 
     const query = buildRecordingQuery(rawTitle, rawArtist, rawAlbum);
-    const res = await request('recording', { query, limit: SEARCH_LIMIT });
-    if (!res || typeof res !== 'object' || !Array.isArray(res.recordings)) return null;
-
-    const offset = Number(res.offset) || 0;
-    if (offset !== 0 || (typeof res.count === 'number' && Number.isFinite(res.count) && res.count > res.recordings.length)) {
-      return null;
-    }
+    const recordings = await searchRecordings(query, request);
+    if (!recordings) return null;
 
     const groupIds = new Set();
     const candidates = new Map();
     const rgMeta = { title: '', firstReleaseDate: '', earliestDate: '' };
 
-    for (const rec of res.recordings) {
+    for (const rec of recordings) {
       if (!rec || typeof rec !== 'object' || rec.video === true) continue;
       if (norm(rec.title) !== targetTitle) continue;
       if (!isDurationMatch(rec.length, duration)) continue;
@@ -363,6 +379,8 @@
 
         const gid = rg.id.toLowerCase();
         groupIds.add(gid);
+        // Even with identical names, an album and its title single have
+        // different tracklists. The player doesn't identify the edition.
         if (groupIds.size > 1) return null;
 
         if (!rgMeta.title && rgTitle) rgMeta.title = rgTitle;
@@ -421,9 +439,10 @@
     const artist = await request(`artist/${id}`, {});
     if (!artist || typeof artist !== 'object') return null;
 
-    const birthYear = artist.type === 'Person'
-      ? parseYear(artist['life-span'] && artist['life-span'].begin)
-      : null;
+    const life = artist.type === 'Person' ? artist['life-span'] : null;
+    const deathYear = parseYear(life?.end);
+    // A known death without a usable date gives no safe upper bound for ages.
+    const birthYear = (life?.ended || life?.end) && !deathYear ? null : parseYear(life?.begin);
 
     const seen = new Map();
     let offset = 0;
@@ -459,7 +478,7 @@
     }
 
     const groups = [...seen.values()].sort((a, b) => compareDate(a.date, b.date) || compareAscii(a.id, b.id));
-    return { birthYear, groups };
+    return { birthYear, deathYear, groups };
   }
 
   globalThis.MusicBrainz = { album, career };

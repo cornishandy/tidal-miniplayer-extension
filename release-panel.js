@@ -203,7 +203,7 @@
 
   // A single keyboard stop walks every credit, even coincident dots and
   // undated releases. Only dated releases get a position on the timeline.
-  function drawGauge({ groups, birthYear }) {
+  function drawGauge({ groups, birthYear, deathYear }) {
     const mount = artist.lastChild;
     if (!groups.length) { mount.textContent = 'No credited releases found.'; return; }
     const lanes = ['Albums', 'Soundtracks', 'Live & compilations', 'Singles & EPs'];
@@ -216,7 +216,9 @@
     const first = dated[0]?.year;
     const last = Math.max(new Date().getFullYear(), dated.at(-1)?.year || 0);
     const position = t => 100 * (t - first) / (last + 1 - first);
-    const age = year => birthYear && year >= birthYear ? 'age ~' + (year - birthYear) : '';
+    // Year precision can't order a death and a release within the same year.
+    const age = year => birthYear && year >= birthYear && (!deathYear || year < deathYear)
+      ? 'age ~' + (year - birthYear) : '';
     const graph = elem('div', null, 'career-graph');
     graph.tabIndex = 0;
     graph.setAttribute('role', 'slider');

@@ -56,12 +56,14 @@ try {
         opts.credentials === 'omit' && opts.redirect === 'error' && opts.referrerPolicy === 'no-referrer' });
       const ok = obj => new Response(JSON.stringify(obj), { headers: { 'Content-Type': 'application/json' } });
       if (url.pathname === '/ws/2/recording') {
+        if (url.searchParams.get('query').includes('Busy')) return new Response(null, { status: 503 });
         if (url.searchParams.get('query').includes('Unknown')) return ok({ count: 0, recordings: [] });
         return ok({ count: 1, recordings: [{ ...tracks[2].recording, releases: [release] }] });
       }
       if (url.pathname === '/ws/2/release/' + id(3)) return ok({ ...release, media: [{ tracks, position: 1 }] });
       if (url.pathname.startsWith('/ws/2/artist/')) return ok({ id: url.pathname.split('/').at(-1),
-        type: url.pathname.endsWith(id(1)) ? 'Person' : 'Group', 'life-span': { begin: '1960-11-12' } });
+        type: url.pathname.endsWith(id(1)) ? 'Person' : 'Group',
+        'life-span': { begin: '1960-11-12', end: '2019-01', ended: true } });
       if (url.pathname === '/ws/2/release-group') {
         const start = Number(url.searchParams.get('offset'));
         return ok({ 'release-group-count': groups.length, 'release-groups': groups.slice(start, start + 100) });
@@ -131,8 +133,14 @@ try {
   await page.waitForSelector('.career-graph');
   await shot('artist');
   const graph = page.locator('.career-graph');
+  assert.match(await page.locator('.release-readout').innerText(), /age ~56/);
+  assert.doesNotMatch(await page.locator('.career-ends span').last().innerText(), /age /);
+  assert.doesNotMatch(await page.locator('.career-axis').innerText(), /age ~60/);
   await graph.press('End');
   assert.match(await page.locator('.release-readout').innerText(), /Undated/);
+  for (let i = 0; i < 3; i++) await graph.press('ArrowLeft');
+  assert.match(await graph.getAttribute('aria-valuetext'), /2025/);
+  assert.doesNotMatch(await graph.getAttribute('aria-valuetext'), /age /);
   await graph.click({ position: { x: 95, y: 45 } });
   assert.doesNotMatch(await page.locator('.release-readout').innerText(), /Undated/);
   await shot('inspect');
@@ -157,13 +165,20 @@ try {
   await page.evaluate(() => releasePanel.update({ lookupTrack: { ...fixture.lookupTrack, title: 'Unknown' } }));
   await page.getByText(/No sure match/).waitFor({ timeout: 6000 });
   assert.equal(await graph.count(), 0);
+  await page.evaluate(() => releasePanel.update({ lookupTrack: { ...fixture.lookupTrack, title: 'Busy' } }));
+  const busy = page.getByText(/MusicBrainz is busy/);
+  await busy.waitFor({ timeout: 6000 });
+  const delayed = await calls();
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await busy.waitFor({ timeout: 3000 });
+  assert.deepEqual(await calls(), delayed, 'Retry must obey the service cooldown');
   await page.locator('#tab-signal').click();
   await page.locator('.lookup-opt').click();
   await page.waitForFunction(async () => !(await chrome.storage.local.get('releaseCache')).releaseCache);
   assert.equal(await page.locator('#release-tabs').isVisible(), false);
   assert.deepEqual(errors, []);
   assert.deepEqual(http, []);
-  console.log('PASS · off by default, album, career, keyboard, touch target, group ages, widths, timing, cache, clear, ambiguous and missing');
+  console.log('PASS · off by default, album, career, keyboard, touch target, lifespan, widths, timing, cache, clear, ambiguous, missing and busy');
 } finally {
   await context?.close();
   rmSync(temp, { recursive: true, force: true });
