@@ -2553,9 +2553,31 @@ test('unfocused side panel follows authoritative frame.bypass and dyn.modes in b
     }
     return origSend(msg, cb);
   };
+  // Pre-warm a visible cut state so bypass suppression is proven to actively clear it, not rely on cold smoothing.
+  p.run('bandCuts.bass.state = { value: 6, visible: true }; paintBandCuts();');
+  assert.equal(p.run('bandCuts.bass.state.visible'), true);
   p.run('isCapturingActive = true; requestAudioFrame()');
   assert.equal(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)', 'live frame.bypass=true immediately reports Bypassed');
   assert.equal(p.get('val-comp').textContent, 'off', 'live frame.bypass=true immediately marks AUTO off');
   assert.equal(p.get('val-match').textContent, 'off', 'live frame.bypass=true immediately marks MATCH off');
-  assert.equal(p.run('bandCuts.bass.state.visible'), false, 'live frame.bypass=true hides phantom red cut indicators');
+  assert.equal(p.run('bandCuts.bass.state.value'), 0, 'live frame.bypass=true resets active cut value to 0');
+  assert.equal(p.run('bandCuts.bass.state.visible'), false, 'live frame.bypass=true hides active red cut indicators');
+
+  // Astra R5: unfocused panel on Flat while another surface lowers Master to 50% (exiting bypass) must not fabricate cut 6 dB.
+  p.sandbox.chrome.runtime.sendMessage = origSend;
+  p.focus();
+  await p.idle();
+  assert.equal(p.state().params.bypass, true);
+  q.resetModes();
+  await q.idle();
+  q.slider('gain', 0.5);
+  await q.idle();
+  p.run(readFileSync(join(root, 'filter-modes.js'), 'utf8'));
+  // Both with authoritative frame.params and with frame.params omitted, cut-mid must stay neutral (no false cut 6 dB).
+  p.run('isCapturingActive = true; cutFrameAt = Date.now() - 3000; updateBandCuts({ isCapturing: true, bypass: false, params: { bass: 0, hpf: 20, mid: 0, high: 0, gain: 0.5, semitones: 0, autoBalance: false, bypass: false, stageBypass: {} }, input: Array(72).fill(-35), output: Array(72).fill(-41) })');
+  assert.doesNotMatch(p.get('cut-mid').textContent, /cut/, 'authoritative frame.params avoids false cut 6 dB');
+  assert.equal(p.run('bandCuts.mid.state.visible'), false);
+  p.run('isCapturingActive = true; cutFrameAt = Date.now() - 3000; updateBandCuts({ isCapturing: true, bypass: false, input: Array(72).fill(-35), output: Array(72).fill(-41) })');
+  assert.doesNotMatch(p.get('cut-mid').textContent, /cut/, 'mismatched frame.bypass without params suppresses false cut 6 dB');
+  assert.equal(p.run('bandCuts.mid.state.visible'), false);
 });

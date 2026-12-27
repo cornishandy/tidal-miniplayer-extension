@@ -355,7 +355,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // One snapshot of both spectra, in dB (0 = full-scale sine), for the popup's live display.
       if (isCapturing && inputAnalyser && outputAnalyser && audioCtx) {
         touchMeterDemand();
-        sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, bypass: currentParams.bypass === true, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
+        sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, bypass: currentParams.bypass === true, params: currentParams, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
       } else {
         sendResponse({ isCapturing: false });
       }

@@ -275,14 +275,19 @@ function paintBandCuts() {
 
 function updateBandCuts(frame) {
   const now = Date.now();
-  const effectiveParams = (frame && typeof frame.bypass === 'boolean')
-    ? { ...currentParams, bypass: frame.bypass }
-    : currentParams;
-  const cuts = EqCuts.measure(frame, effectiveParams, isCapturingActive, currentMovieMode);
+  let effectiveFrame = frame;
+  let effectiveParams = currentParams;
+  if (frame && frame.params && typeof frame.params === 'object') {
+    effectiveParams = frame.params;
+  } else if (frame && typeof frame.bypass === 'boolean' && frame.bypass !== !!currentParams.bypass) {
+    // Frame bypass disagrees with stale local sliders and omits authoritative params: suppress cut estimates until synchronized.
+    effectiveFrame = null;
+  }
+  const cuts = EqCuts.measure(effectiveFrame, effectiveParams, isCapturingActive, currentMovieMode);
   for (const [band, ui] of Object.entries(bandCuts)) {
     ui.state = EqCuts.smooth(ui.state, cuts[band], cutFrameAt == null ? 66 : now - cutFrameAt);
   }
-  cutFrameAt = frame ? now : null;
+  cutFrameAt = effectiveFrame ? now : null;
   paintBandCuts();
 }
 
