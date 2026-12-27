@@ -236,11 +236,13 @@ test('B1 demand-gated meters: zero postMessage when off, bit-exact audio, resume
   }
 });
 
-test('B1 offscreen.js wiring: 96 kHz fftSize=16384, warmShaper lazy connect, 6 ms lookahead pre-prime, demand-gated meters', () => {
+test('B1 offscreen.js wiring: 96 kHz fftSize=16384, warmShaper lazy connect + 15 ms pre-prime, 6 ms lookahead pre-prime, bypass analyser tap, demand-gated meters', () => {
   const off = read('offscreen.js');
   assert.match(off, /const analyserFft = ctx\.sampleRate > 48000 \? 16384 : 8192;/, '96 kHz uses 16384-point FFT');
   assert.match(off, /const prePrimeAt = now \+ 0\.006;/, 'Look-ahead switch-in pre-primes 6 ms');
+  assert.match(off, /g\.warmReadyAt = now \+ 0\.015;/, 'Warm ceiling cold connect pre-primes 15 ms before crossfade');
   assert.match(off, /if \(currentDynamics\.ceiling === 'warm'\)\s*\{\s*warmPreGain\.connect\(warmShaper\);/, 'warmShaper stays disconnected in Clean default');
+  assert.match(off, /directPassThroughGain\.connect\(outputAnalyser\);/, 'Flat (Bypass) audio feeds outputAnalyser honestly');
   assert.match(off, /touchMeterDemand\(\);/, 'GET_AUDIO_FRAME drives demand-gated worklet meters');
   assert.doesNotMatch(off, /scheduleWorkletActive\(\s*g\.matchNode/, 'LoudnessMatch is never parked');
 });

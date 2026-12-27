@@ -131,6 +131,7 @@ let limiterFastGain = null, lookaheadNode = null, lookaheadGain = null, limiterO
 let warmPreGain = null, warmShaper = null, ceilingCleanGain = null, ceilingWarmGain = null, outputSum = null; // CEIL
 let warmConnected = false;                                 // B1: 4x warmShaper connected only while Warm ceiling active
 let warmDisconnectTimer = null;
+let warmReadyAt = 0;                                       // B1: pre-prime 4x warmShaper 15 ms before opening ceilingWarmGain
 let lookaheadActive = false;                               // B1: track lookahead parking so switch-in pre-primes 6 ms
 let lookaheadReadyAt = 0;
 let metersActive = false;                                  // B1: demand-gated worklet meter posts
@@ -354,7 +355,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // One snapshot of both spectra, in dB (0 = full-scale sine), for the popup's live display.
       if (isCapturing && inputAnalyser && outputAnalyser && audioCtx) {
         touchMeterDemand();
-        sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
+        sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, bypass: currentParams.bypass === true, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
       } else {
         sendResponse({ isCapturing: false });
       }
@@ -710,6 +711,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
       warmPreGain,
       warmShaper,
       warmConnected: false,
+      warmReadyAt: 0,
       outputSum,
       ceilingTap,
       inputAnalyser,
@@ -802,6 +804,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
 
     sourceNodeLocal.connect(inputAnalyser);
     outputSum.connect(outputAnalyser);
+    directPassThroughGain.connect(outputAnalyser);
     return g;
   } catch (err) {
     abortCtx();
@@ -851,6 +854,7 @@ function installGraph(g) {
   warmPreGain = g.warmPreGain;
   warmShaper = g.warmShaper;
   warmConnected = !!g.warmConnected;
+  warmReadyAt = g.warmReadyAt || 0;
   outputSum = g.outputSum;
   ceilingTap = g.ceilingTap;
   inputAnalyser = g.inputAnalyser;
@@ -949,6 +953,7 @@ function cleanupCaptureState() {
   meterIdleTimer = null;
   metersActive = false;
   warmConnected = false;
+  warmReadyAt = 0;
   lookaheadActive = false;
   lookaheadReadyAt = 0;
   clearTimeout(reviveTimer);
@@ -1033,7 +1038,7 @@ function applyRoutingState({ immediate = false } = {}) {
     audioCtx, pitchNode, pitchPrimed, pitchHoldUntil,
     dspPathGain, directPassThroughGain, autoBalanceWetGain, autoBalanceBypassGain, bandLevelerGain, autoBalanceComp,
     matchWetGain, matchDryGain, lookaheadGain, limiterFastGain, ceilingWarmGain, ceilingCleanGain, pitchWetGain, pitchDryGain,
-    bandLevelerNode, matchNode, lookaheadNode, lookaheadActive, lookaheadReadyAt, warmPreGain, warmShaper, warmConnected, guard,
+    bandLevelerNode, matchNode, lookaheadNode, lookaheadActive, lookaheadReadyAt, warmPreGain, warmShaper, warmConnected, warmReadyAt, guard,
     movieMode: currentMovieMode,
     isLive: true
   };
@@ -1041,6 +1046,7 @@ function applyRoutingState({ immediate = false } = {}) {
   lookaheadActive = !!bundle.lookaheadActive;
   lookaheadReadyAt = bundle.lookaheadReadyAt || 0;
   warmConnected = !!bundle.warmConnected;
+  warmReadyAt = bundle.warmReadyAt || 0;
 }
 
 // Gain routing for one graph bundle. `g` carries its own nodes, its own primed flag and its own context, so a graph
@@ -1140,8 +1146,10 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
   }
   g.lookaheadActive = useLookahead;
 
-  // B1: connect 4x oversampled warmShaper only when Warm ceiling is active; disconnect after fade-out.
+  // B1: connect 4x oversampled warmShaper only when Warm ceiling is active; on cold connect pre-prime
+  // 15 ms before opening ceilingWarmGain so Blink's graph commit and 4x oversampler settle click-free.
   const useWarm = dyn.ceiling === 'warm';
+  let warmJustConnected = false;
   if (g.isLive && g.warmPreGain && g.warmShaper) {
     if (useWarm) {
       clearTimeout(warmDisconnectTimer);
@@ -1149,6 +1157,7 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
       if (!g.warmConnected) {
         try { g.warmPreGain.connect(g.warmShaper); } catch (_) {}
         g.warmConnected = true;
+        warmJustConnected = true;
       }
     } else if (g.warmConnected && immediate) {
       clearTimeout(warmDisconnectTimer);
@@ -1168,8 +1177,30 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
       }, 250);
     }
   }
-  set(g.ceilingWarmGain, useWarm ? 1.0 : 0.0);
-  set(g.ceilingCleanGain, useWarm ? 0.0 : 1.0);
+  if (useWarm && warmJustConnected && !immediate) {
+    g.warmReadyAt = now + 0.015;
+  } else if (!useWarm || immediate) {
+    g.warmReadyAt = 0;
+  }
+  if (useWarm && !immediate && g.warmReadyAt > now && g.ceilingWarmGain && g.ceilingCleanGain && typeof g.ceilingWarmGain.gain.cancelScheduledValues === 'function') {
+    g.ceilingWarmGain.gain.cancelScheduledValues(now);
+    g.ceilingWarmGain.gain.setValueAtTime(g.ceilingWarmGain.gain.value, now);
+    g.ceilingWarmGain.gain.setTargetAtTime(1.0, g.warmReadyAt, rampTime);
+    g.ceilingCleanGain.gain.cancelScheduledValues(now);
+    g.ceilingCleanGain.gain.setValueAtTime(g.ceilingCleanGain.gain.value, now);
+    g.ceilingCleanGain.gain.setTargetAtTime(0.0, g.warmReadyAt, rampTime);
+  } else {
+    if (!immediate && g.ceilingWarmGain && typeof g.ceilingWarmGain.gain.cancelScheduledValues === 'function') {
+      g.ceilingWarmGain.gain.cancelScheduledValues(now);
+      g.ceilingWarmGain.gain.setValueAtTime(g.ceilingWarmGain.gain.value, now);
+    }
+    if (!immediate && g.ceilingCleanGain && typeof g.ceilingCleanGain.gain.cancelScheduledValues === 'function') {
+      g.ceilingCleanGain.gain.cancelScheduledValues(now);
+      g.ceilingCleanGain.gain.setValueAtTime(g.ceilingCleanGain.gain.value, now);
+    }
+    set(g.ceilingWarmGain, useWarm ? 1.0 : 0.0);
+    set(g.ceilingCleanGain, useWarm ? 0.0 : 1.0);
+  }
 
   // The shifter is in the path only while a shift is set and it is producing audio (it adds about 0.14 s of delay);
   // 0 st is a true bypass, and the shifter is parked then. Movie mode (1.5.6, L-02) locks Pitch off for video sync.

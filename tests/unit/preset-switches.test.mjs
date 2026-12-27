@@ -723,6 +723,11 @@ function openPopup(bg, search = '') {
       get('mode-' + name).value = value;
       get('mode-' + name).onchange();
     },
+    tag(band) {
+      const btn = tags.find((t) => t.dataset.band === band);
+      assert.ok(btn, 'band tag ' + band);
+      btn.onclick();
+    },
     held,
     replies,
     sent,
@@ -2367,4 +2372,77 @@ test('M-01 Mini bar scrim appears only for fresh (<10 s) minibarHint and ignores
   assert.equal(freshPanel.get('minibar-scrim').hidden, false, 'fresh minibarHint shows click-anywhere scrim');
   freshPanel.advance(8000);
   assert.equal(freshPanel.get('minibar-scrim').hidden, true, 'scrim auto-dismisses after 8 s');
+});
+
+test('R-07 stale inline Reset/Delete confirmation invalidates when another window advances preset state', async () => {
+  // Case 1: Reset A stays open while another window deletes A and selects B.
+  const bg = await seedSurfaces();
+  const p = openPopup(bg, '?panel=1');
+  const q = openPopup(bg);
+  await p.idle();
+  await q.idle();
+
+  p.get('btn-reset-defaults').onclick();
+  assert.equal(p.get('preset-inline-bar').hidden, false);
+  assert.match(p.get('preset-inline-prompt').textContent, /Reset "A"/);
+
+  q.remove();
+  await q.idle();
+  q.select('B');
+  await q.idle();
+
+  p.focus();
+  await p.idle();
+  assert.equal(p.get('preset-inline-bar').hidden, true, 'external rev change closes stale Reset confirmation');
+  assert.equal(p.get('preset-picker').hidden, false);
+  assert.equal(p.state().name, 'B');
+  p.get('preset-inline-confirm').onclick();
+  await p.idle();
+  assert.equal(bg.local.currentPreset, 'B', 'stale Reset confirm cannot trigger factory reset or overwrite B');
+  assert.equal(p.sent.filter((m) => m.type === 'RESET_DEFAULT_PRESETS').length, 0);
+
+  // Case 2: Delete B stays open while another window updates B.
+  p.get('btn-delete-preset').onclick();
+  assert.equal(p.get('preset-inline-bar').hidden, false);
+  q.slider('bass', 18);
+  q.advance(60);
+  await q.idle();
+  q.update();
+  await q.idle();
+
+  p.focus();
+  await p.idle();
+  assert.equal(p.get('preset-inline-bar').hidden, true, 'external update closes stale Delete confirmation');
+  p.get('preset-inline-confirm').onclick();
+  await p.idle();
+  assert.ok(bg.local.presets.B, 'stale Delete confirm cannot delete updated preset B');
+  assert.equal(p.sent.filter((m) => m.type === 'DELETE_PRESET').length, 0);
+});
+
+test('Local Signal card reports Flat (Bypass) and per-band bypasses honestly', async () => {
+  const bg = await seedSurfaces();
+  const p = openPopup(bg, '?panel=1');
+  await p.idle();
+
+  if (!p.state().params.autoBalance) { p.tag('comp'); await p.idle(); }
+  p.mode('leveler', 'slow');
+  await p.idle();
+  assert.match(p.get('sig-modes').textContent, /Slow release/);
+
+  // Switching to Flat (Bypass) must report Bypassed, never active dynamics modes.
+  p.select('Flat (Bypass)');
+  await p.idle();
+  assert.equal(p.state().params.bypass, true);
+  assert.equal(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)');
+
+  // Returning to A and bypassing AUTO (comp) must not report Slow release as active.
+  p.select('A');
+  await p.idle();
+  if (!p.state().params.autoBalance) { p.tag('comp'); await p.idle(); }
+  p.mode('leveler', 'slow');
+  await p.idle();
+  assert.match(p.get('sig-modes').textContent, /Slow release/);
+  p.tag('comp');
+  await p.idle();
+  assert.doesNotMatch(p.get('sig-modes').textContent, /Slow release/, 'bypassed AUTO mode is not reported as active');
 });

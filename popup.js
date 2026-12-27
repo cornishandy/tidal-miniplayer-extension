@@ -514,14 +514,20 @@ function setSigField(key, text) {
 }
 
 function describeActiveModes() {
-  const active = [];
   const p = getParamsFromUI();
-  if (p.hpfSlope === 24) active.push('Steep HPF');
-  if (p.bassShape === 'tight') active.push('Tight Bass');
-  else if (p.bassShape === 'deep') active.push('Deep Bass');
-  if (dynamics.bassGuard) active.push('Bass guard');
-  else if (dynamics.leveler === 'slow') active.push('Slow release');
-  else if (dynamics.leveler === 'bass') active.push('Bass only');
+  if (p.bypass) return 'Bypassed (direct pass-through)';
+  const off = typeof bandOff !== 'undefined' ? bandOff : {};
+  const active = [];
+  if (!off.hpf && p.hpfSlope === 24) active.push('Steep HPF');
+  if (!off.bass) {
+    if (p.bassShape === 'tight') active.push('Tight Bass');
+    else if (p.bassShape === 'deep') active.push('Deep Bass');
+  }
+  if (!off.comp) {
+    if (dynamics.bassGuard) active.push('Bass guard');
+    else if (dynamics.leveler === 'slow') active.push('Slow release');
+    else if (dynamics.leveler === 'bass') active.push('Bass only');
+  }
   if (dynamics.match) active.push('MATCH on');
   if (dynamics.limiter === 'lookahead') active.push('Look-ahead');
   if (dynamics.ceiling === 'warm') active.push('Warm ceiling');
@@ -531,18 +537,21 @@ function describeActiveModes() {
 function updateLocalSignalCard(frame = physics.frame) {
   if (!sigEls.pill) return;
   const sum = frame && typeof physics.spectrumSummary === 'function' ? physics.spectrumSummary(frame) : null;
+  const isBypassed = !!(frame && frame.bypass) || !!currentParams.bypass;
   setSigField('pill', isCapturingActive ? 'Zero network · Live' : 'Zero network · Standby');
   setSigField('engine', isCapturingActive
-    ? `${sum ? sum.rateLabel : `${+(physics.sampleRate / 1000).toFixed(1)} kHz`} · Stereo · Active`
+    ? `${sum ? sum.rateLabel : `${+(physics.sampleRate / 1000).toFixed(1)} kHz`} · Stereo · ${isBypassed ? 'Bypassed' : 'Active'}`
     : 'Standby (EQ off)');
   setSigField('buffer', currentMovieMode ? 'Movie (low-delay)' : 'Music (playback)');
   if (!isCapturingActive || !sum) {
     setSigField('spectrum', 'idle');
   } else if (sum.silent) {
-    setSigField('spectrum', 'silent');
+    setSigField('spectrum', isBypassed ? 'bypass · silent' : 'silent');
   } else {
     const fmtDb = (v) => `${v < -0.05 ? '−' : ''}${Math.abs(v).toFixed(1)}`;
-    setSigField('spectrum', `in ${fmtDb(sum.inDb)} → out ${fmtDb(sum.outDb)} dB`);
+    setSigField('spectrum', isBypassed
+      ? `bypass · ${fmtDb(sum.outDb)} dB`
+      : `in ${fmtDb(sum.inDb)} → out ${fmtDb(sum.outDb)} dB`);
   }
   setSigField('modes', describeActiveModes());
   const isFactory = factoryPresetNames.includes(currentPresetName);
@@ -1688,9 +1697,13 @@ function paintPresetSnapshot(snap) {
   refreshPresetCache(snap);
   const rev = Number.isInteger(snap.stateRev) ? snap.stateRev : null;
   if (rev == null || rev < viewRev) return;
+  const revAdvanced = rev > viewRev;
   viewRev = rev;
   authoritativePresetPaint = true;
   const name = snap.currentPreset || currentPresetName;
+  if (inlineBarMode === 'confirm' && (revAdvanced || (inlineBarTarget != null && name !== inlineBarTarget))) {
+    closePresetInlineBar({ restoreFocus: false });
+  }
   currentPresetName = name;
   populatePresets(name);
   const p = normaliseBypass(stripDynamics(snap.currentParams || presets[name] || {}));
@@ -1825,9 +1838,15 @@ btnNextPreset.onclick = () => { if (!btnNextPreset.disabled) stepPreset(1); };
 // Zero-shift inline bar replacing native prompt/confirm dialogs (1A, 0.0 px popup height change).
 let inlineBarAction = null;
 let inlineBarTrigger = null;
+let inlineBarMode = null;
+let inlineBarRev = null;
+let inlineBarTarget = null;
 
 function closePresetInlineBar({ restoreFocus = true } = {}) {
   inlineBarAction = null;
+  inlineBarMode = null;
+  inlineBarRev = null;
+  inlineBarTarget = null;
   const trigger = inlineBarTrigger;
   inlineBarTrigger = null;
   if (presetInlineBar) presetInlineBar.hidden = true;
@@ -1837,10 +1856,13 @@ function closePresetInlineBar({ restoreFocus = true } = {}) {
   }
 }
 
-function openPresetInlineBar({ mode, promptText, defaultValue, confirmLabel, danger = false, trigger, onConfirm }) {
+function openPresetInlineBar({ mode, promptText, defaultValue, confirmLabel, danger = false, trigger, target = null, onConfirm }) {
   if (!presetInlineBar || !presetPicker || !presetInlineConfirm) return;
   inlineBarAction = onConfirm;
   inlineBarTrigger = trigger || null;
+  inlineBarMode = mode || null;
+  inlineBarRev = viewRev;
+  inlineBarTarget = target;
   presetPicker.hidden = true;
   presetInlineBar.hidden = false;
   if (presetInlinePrompt) {
@@ -1866,6 +1888,10 @@ if (presetInlineConfirm) {
   presetInlineConfirm.onclick = () => {
     const fn = inlineBarAction;
     if (!fn) { closePresetInlineBar(); return; }
+    if (inlineBarMode === 'confirm' && (viewRev !== inlineBarRev || (inlineBarTarget != null && currentPresetName !== inlineBarTarget))) {
+      closePresetInlineBar({ restoreFocus: false });
+      return;
+    }
     const keepOpen = fn(presetInlineInput ? presetInlineInput.value : '');
     if (keepOpen !== true) closePresetInlineBar({ restoreFocus: false });
   };
@@ -1966,6 +1992,7 @@ btnDeletePreset.onclick = () => {
     confirmLabel: 'Delete',
     danger: true,
     trigger: btnDeletePreset,
+    target,
     onConfirm: () => {
       runPresetOperation({ type: 'DELETE_PRESET', name: target });
       return false;
@@ -1982,6 +2009,7 @@ btnResetDefaults.onclick = () => {
     promptText: isFactory ? `Restore factory "${target}"?` : `Reset "${target}" to saved?`,
     confirmLabel: 'Reset',
     trigger: btnResetDefaults,
+    target,
     onConfirm: () => {
       runPresetOperation({ type: 'RESET_DEFAULT_PRESETS', currentPreset: target });
       return false;

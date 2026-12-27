@@ -453,6 +453,7 @@ input:checked + .slider-round:before {
   justify-content: space-between;
   align-items: center;
   flex-wrap: nowrap;
+  gap: 4px;
   height: 20px;
   overflow: hidden;
   margin-bottom: 4px;
@@ -462,7 +463,9 @@ input:checked + .slider-round:before {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .section-title {
@@ -475,18 +478,21 @@ input:checked + .slider-round:before {
 
 /* Beside the badge, still inside the 20 px row: "EQ + switches" or "EQ only". */
 .preset-switch-label {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   letter-spacing: 0;
   line-height: 1;
   color: var(--text-muted, #9a9aa5);
   white-space: nowrap;
-  flex-shrink: 0;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .preset-badge-saved,
 .preset-badge-modified {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   padding: 0 4px;
   border-radius: 9px;
@@ -519,7 +525,7 @@ input:checked + .slider-round:before {
 .preset-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
   white-space: nowrap;
 }
@@ -531,7 +537,7 @@ input:checked + .slider-round:before {
   color: var(--accent, #00e5ff);
   cursor: pointer;
   font-weight: 600;
-  padding: 0 3px;
+  padding: 0 2px;
   border-radius: 3px;
 }
 
@@ -544,9 +550,9 @@ input:checked + .slider-round:before {
   background: rgba(255, 194, 51, 0.12);
   border: 1px solid rgba(255, 194, 51, 0.34);
   border-radius: 9px;
-  padding: 0 6px;
+  padding: 0 5px;
   line-height: 16px;
-  font-size: 9.5px;
+  font-size: 9px;
 }
 
 .btn-reset-modes:hover {

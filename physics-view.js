@@ -240,9 +240,15 @@ class PhysicsView {
       next = 'waiting for audio…';
     } else {
       const s = this.spectrumSummary(this.frame);
-      next = !s ? 'waiting for audio…'
-        : s.silent ? `${s.rateLabel} · silent`
-        : `${s.rateLabel} · spec ${fmtDb(s.inDb)} → ${fmtDb(s.outDb)} dB`;
+      if (!s) {
+        next = 'waiting for audio…';
+      } else if ((this.frame && this.frame.bypass) || (this.params && this.params.bypass)) {
+        next = s.silent ? `${s.rateLabel} · bypass · silent`
+          : `${s.rateLabel} · bypass · ${fmtDb(s.outDb)} dB`;
+      } else {
+        next = s.silent ? `${s.rateLabel} · silent`
+          : `${s.rateLabel} · spec ${fmtDb(s.inDb)} → ${fmtDb(s.outDb)} dB`;
+      }
     }
     if (this._lastReadout !== next) {
       this._lastReadout = next;

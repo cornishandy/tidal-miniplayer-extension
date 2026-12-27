@@ -1080,6 +1080,54 @@ try {
       await sleep(450);
       const stReparked = (await getStatus()).value;
 
+      // Clean -> Warm cold switch-in click probe (Neon R1 regression guard): hot chord + Look-ahead,
+      // connect probe and wait >450 ms so warmShaper disconnects and the 341 ms analyser buffer is steady,
+      // then measure baseline d2 vs 3 cold Clean -> Warm transitions (excess jump must stay < 0.03).
+      await setParams({ ...hotP, bass: 16, gain: 1.8, autoBalance: true, bypass: false });
+      await setDyn({ leveler: 'full', match: false, limiter: 'lookahead', ceiling: 'clean' });
+      await evalOffscreen(`(() => {
+        const a = window.__warmProbe || (window.__warmProbe = audioCtx.createAnalyser());
+        a.fftSize = 16384; a.smoothingTimeConstant = 0;
+        try { outputSum.connect(a); } catch (_) {}
+        return true;
+      })()`);
+      await sleep(500);
+      const steadyD2 = (await evalOffscreen(`(() => {
+        const b = new Float32Array(16384); window.__warmProbe.getFloatTimeDomainData(b);
+        let m = 0; for (let i = 2; i < b.length; i++) { const d2 = Math.abs(b[i] - 2 * b[i - 1] + b[i - 2]); if (d2 > m) m = d2; }
+        return +m.toFixed(4);
+      })()`)).value;
+      const warmSwitchJumps = [];
+      for (let t = 0; t < 3; t++) {
+        await evalOffscreen(`(() => {
+          window.__warmMaxD2 = 0;
+          const b = new Float32Array(16384);
+          window.__warmTimer = setInterval(() => {
+            window.__warmProbe.getFloatTimeDomainData(b);
+            for (let i = 2; i < b.length; i++) {
+              const d2 = Math.abs(b[i] - 2 * b[i - 1] + b[i - 2]);
+              if (d2 > window.__warmMaxD2) window.__warmMaxD2 = d2;
+            }
+          }, 25);
+          return true;
+        })()`);
+        await setDyn({ leveler: 'full', match: false, limiter: 'lookahead', ceiling: 'warm' });
+        await sleep(220);
+        const maxD2 = (await evalOffscreen(`(() => { clearInterval(window.__warmTimer); return +window.__warmMaxD2.toFixed(4); })()`)).value;
+        warmSwitchJumps.push(maxD2);
+        await setDyn({ leveler: 'full', match: false, limiter: 'lookahead', ceiling: 'clean' });
+        await sleep(450); // > 250 ms so warmShaper fully disconnects and buffer settles before next cold switch-in
+      }
+      await setDyn(DEFAULT_DYN);
+
+      // Flat (Bypass) honesty (Astra R1 regression guard): outputAnalyser sees live direct audio & readout says bypass.
+      await setParams({ ...hotP, bypass: true });
+      await sleep(350);
+      const bypassPeak = (await evalOffscreen(`(() => { const b = new Float32Array(2048); outputAnalyser.getFloatTimeDomainData(b); let m = 0; for (let i = 0; i < b.length; i++) { const a = Math.abs(b[i]); if (a > m) m = a; } return Math.round(m * 1000) / 1000; })()`)).value;
+      const bypassReadout = await popup.evaluate(() => document.getElementById('physics-readout')?.textContent || '');
+      await setParams({ ...hotP, autoBalance: true, bypass: false });
+      await sleep(250);
+
       // Demand-gated worklet meters: active while popup polls, idle after popup unloads (pagehide) > 1.5 s, active again on reopen.
       await sleep(250);
       const metersOn = (await getStatus()).value?.b1?.metersActive;
@@ -1101,10 +1149,12 @@ try {
         && stReparked?.b1?.bandActive === false
         && stReparked?.b1?.lookaheadActive === false
         && stReparked?.b1?.warmConnected === false
+        && warmSwitchJumps.length === 3 && warmSwitchJumps.every((d) => d <= steadyD2 + 0.03)
+        && bypassPeak > 0.01 && /bypass/i.test(bypassReadout) && /dB/.test(bypassReadout)
         && metersOn === true && metersOff === false && metersResumed === true;
-      record('W-B1-ENGINE', 'Engine B1: idle band-leveler/lookahead-limiter park and warmShaper disconnects in defaults, all wake cleanly with peak-safe audio and re-park after fade, FFT adapts to sample rate (16384 at >48 kHz), and worklet meters auto-pause when UI is hidden',
+      record('W-B1-ENGINE', 'Engine B1: idle band-leveler/lookahead-limiter park and warmShaper disconnects in defaults, all wake cleanly with peak-safe click-free audio (including Clean->Warm 15 ms pre-prime) and re-park after fade, Flat bypass reports live output, FFT adapts to sample rate (16384 at >48 kHz), and worklet meters auto-pause when UI is hidden',
         ok ? 'PASS' : 'FAIL',
-        { expectedFft, stDefault, stActive, activePeak, stReparked, metersOn, metersOff, metersResumed }, 'objective-audio');
+        { expectedFft, stDefault, stActive, activePeak, stReparked, steadyD2, warmSwitchJumps, bypassPeak, bypassReadout, metersOn, metersOff, metersResumed }, 'objective-audio');
     }
 
     // ---- W-PRESET-SWITCHES (1.5.8, R-28): a saved preset brings its switches back; a legacy one does not ----
@@ -1121,9 +1171,12 @@ try {
     const readModes = (pg) => pg.evaluate(() => {
       const label = document.getElementById('preset-switch-label');
       const row = document.querySelector('.section-title-row');
+      const actions = document.querySelector('.preset-actions');
       const reset = document.getElementById('btn-reset-defaults');
+      const resetModes = document.getElementById('btn-reset-modes');
       const lr = label.getBoundingClientRect();
       const rr = row.getBoundingClientRect();
+      const ar = actions.getBoundingClientRect();
       const br = reset.getBoundingClientRect();
       return {
         leveler: document.getElementById('mode-leveler').value,
@@ -1137,9 +1190,12 @@ try {
         resetTitle: reset.title,
         saveTitle: document.getElementById('btn-save-preset').title,
         updateShown: getComputedStyle(document.getElementById('btn-update-preset')).display !== 'none',
+        resetModesShown: !!resetModes && !resetModes.hidden,
         preset: document.getElementById('preset-select').value,
         rowH: +rr.height.toFixed(1),
         labelInside: lr.width > 0 && lr.left >= rr.left - 1 && lr.right <= rr.right + 1 && label.scrollWidth <= label.clientWidth + 1,
+        noHeaderOverlap: lr.right <= ar.left + 0.5,
+        headerGapPx: +(ar.left - lr.right).toFixed(1),
         resetInside: br.width > 0 && br.left >= rr.left - 1 && br.right <= rr.right + 1 && reset.scrollWidth <= reset.clientWidth + 1,
         pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth
       };
@@ -1421,7 +1477,7 @@ try {
         && back.label === 'EQ + switches' && /pressing Reset/.test(back.labelTitle)
         && back.updateTitle === 'Save the current EQ and switches into this preset'
         && back.resetTitle === "Restore this preset's saved EQ and switches"
-        && fitPopup.labelInside && fitPopup.resetInside && fitPopup.rowH === 20 && fitPopup.updateShown
+        && fitPopup.labelInside && fitPopup.noHeaderOverlap && fitPopup.resetModesShown && fitPopup.resetInside && fitPopup.rowH === 20 && fitPopup.updateShown
         && fitPanel.labelInside && fitPanel.resetInside && fitPanel.pageOverflow <= 0
         && surfacesAgree && curveMatches && followOk && confirmationOk;
       switchDetail = { savedPreset, hydrated, onFactory, dynWhileFactory, back, storedBack, curve, engineEff: engineBack?.eff, afterReset, storedReset, engineReset: engineReset?.eff, onLegacy, storedLegacy, onFactoryLabel, storedFactory, fitPopup, fitPanel, agreePanel, agreeWin, followBeforeFocus, followUpdated, followStillHarness, followFlat, followBack, followCache, followRefused, staleHint, harnessBefore, harnessAfter, panelBefore, staleSwitchBefore, staleSwitchAfter, staleSwitchEngine, staleSwitchView, staleSwitchHint, confirmationOk, confirmation };
