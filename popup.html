@@ -185,20 +185,36 @@
           </div>
         </main>
 
-        <!-- Side panel local signal card (3A-local: zero network, shown only in docked side panel) -->
-        <section class="local-signal-card" id="local-signal-card" aria-label="Local signal facts">
-          <div class="lsc-hd">
-            <span class="lsc-title">LOCAL SIGNAL</span>
-            <span class="lsc-src" id="sig-status-pill">Zero network · Standby</span>
+        <!-- Signal stays local. Only the docked panel offers optional release lookups. -->
+        <section class="local-signal-card" id="local-signal-card" aria-label="Signal and releases">
+          <div id="release-tabs" role="tablist" aria-label="Track details" hidden>
+            <button id="tab-signal" role="tab" aria-controls="signal-view" aria-label="Signal" aria-selected="true">Signal</button>
+            <button id="tab-album" role="tab" aria-controls="album-view" aria-label="Album" tabindex="-1" aria-selected="false">Album</button>
+            <button id="tab-artist" role="tab" aria-controls="artist-view" aria-label="Artist" tabindex="-1" aria-selected="false">Artist</button>
           </div>
-          <dl class="lsc-dl">
-            <dt>Audio engine</dt><dd id="sig-engine">Standby (EQ off)</dd>
-            <dt>Buffer mode</dt><dd id="sig-buffer">Music (playback)</dd>
-            <dt>Spectrum level</dt><dd id="sig-spectrum">idle</dd>
-            <dt>Active modes</dt><dd id="sig-modes">1.4.0 defaults</dd>
-            <dt>Preset scope</dt><dd id="sig-preset">EQ only</dd>
-            <dt>Movie Sound</dt><dd id="sig-moviesound">Link ready (127.0.0.1:8791)</dd>
-          </dl>
+          <div id="signal-view">
+            <div class="lsc-hd">
+              <span class="lsc-title">LOCAL SIGNAL</span>
+              <span class="lsc-src" id="sig-status-pill">Standby</span>
+            </div>
+            <dl class="lsc-dl">
+              <dt>Audio engine</dt><dd id="sig-engine">Standby (EQ off)</dd>
+              <dt>Buffer mode</dt><dd id="sig-buffer">Music (playback)</dd>
+              <dt>Spectrum level</dt><dd id="sig-spectrum">idle</dd>
+              <dt>Active modes</dt><dd id="sig-modes">1.4.0 defaults</dd>
+              <dt>Preset scope</dt><dd id="sig-preset">EQ only</dd>
+              <dt>Movie Sound</dt><dd id="sig-moviesound">Link ready (127.0.0.1:8791)</dd>
+            </dl>
+            <label class="lookup-opt">
+              <span><b>Album &amp; artist lookup</b>
+                <small id="lookup-detail">While Album or Artist is open, MusicBrainz gets TIDAL track, artist and album names. Switch off to clear saved results.</small>
+              </span>
+              <span class="switch"><input type="checkbox" id="lookup-enabled" aria-label="Album and artist lookup" aria-describedby="lookup-detail" disabled><span class="slider-round"></span></span>
+            </label>
+          </div>
+          <div id="album-view" role="tabpanel" aria-labelledby="tab-album" hidden></div>
+          <div id="artist-view" role="tabpanel" aria-labelledby="tab-artist" hidden></div>
+          <div id="lookup-status" role="status"></div>
         </section>
       </section>
 
@@ -232,6 +248,7 @@
 
   <script src="filter-modes.js"></script>
   <script src="physics-view.js"></script>
+  <script src="release-panel.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

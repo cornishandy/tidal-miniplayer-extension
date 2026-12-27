@@ -79,12 +79,36 @@
     const favBtn = getFavoriteButton();
     currentTrackInfo = {
       title, artist, artwork, isPlaying, currentTime, duration,
+      lookupTrack: lookupMetadata(footer, titleEl, artistEl, duration),
       trackUrl: titleEl ? titleEl.href || titleEl.closest('a[href]')?.href || '' : '',
       mediaSrc: media ? media.currentSrc || media.src || '' : '',
       favoriteFound: !!favBtn,
       isFavorite: isTrackFavorited(favBtn)
     };
     return currentTrackInfo;
+  }
+
+  // Never search generic page fallbacks. Require a player-scoped title and
+  // credits or a complete Media Session record, without mixing the two.
+  function lookupMetadata(footer, titleEl, artistEl, duration) {
+    if (!Number.isFinite(duration) || duration <= 0) return null;
+    const meta = navigator.mediaSession?.metadata;
+    const player = footer !== document && (footer.matches('#footerPlayer, [data-test="footer-player"]')
+      || footer.querySelector('[data-test="playback-controls"]'));
+    let title = meta?.title?.trim(), artist = meta?.artist?.trim(), album = meta?.album?.trim();
+    if (player && titleEl && artistEl && footer.contains(titleEl) && footer.contains(artistEl)) {
+      title = titleEl.textContent.trim();
+      artist = artistEl.textContent.trim();
+      const names = [...footer.querySelectorAll('a[href^="/artist/"]')]
+        .map(link => link.textContent.trim()).filter(Boolean);
+      const same = meta?.title === title && meta.artist?.includes(artist);
+      if (names.length > 1) artist = [...new Set(names)].join(', ');
+      else if (same) artist = meta.artist;
+      album = footer.querySelector('[data-test="track-album"], [data-test="footer-album-title"]')?.textContent.trim()
+        || (same ? meta.album : '');
+    }
+    if (!title || !artist || title === 'No Track Playing' || artist === 'Tidal') return null;
+    return { title, artist, album: album || '', duration: Math.round(duration) };
   }
 
   // The largest cover available: the biggest mediaSession artwork, else the biggest srcset candidate,

@@ -571,7 +571,7 @@ function updateLocalSignalCard(frame = physics.frame) {
   const frameBypass = (frame && typeof frame.bypass === 'boolean') ? frame.bypass : null;
   const frameDyn = (frame && typeof frame.dyn === 'object') ? frame.dyn : null;
   const isBypassed = frameBypass !== null ? frameBypass : !!currentParams.bypass;
-  setSigField('pill', isCapturingActive ? 'Zero network · Live' : 'Zero network · Standby');
+  setSigField('pill', isCapturingActive ? 'Live' : 'Standby');
   setSigField('engine', isCapturingActive
     ? `${sum ? sum.rateLabel : `${+(physics.sampleRate / 1000).toFixed(1)} kHz`} · Stereo · ${isBypassed ? 'Bypassed' : 'Active'}`
     : 'Standby (EQ off)');
@@ -795,8 +795,12 @@ if (isPanel && chrome.storage?.onChanged?.addListener) {
 }
 
 // ---------- Track info polling ----------
+let trackRead = 0;
 function refreshTrackInfo() {
+  const read = ++trackRead;
   chrome.runtime.sendMessage({ type: 'FORWARD_PLAYER_COMMAND', command: { type: 'GET_TRACK_INFO' } }, (res) => {
+    if (read !== trackRead) return;
+    if (chrome.runtime.lastError || !res?.title) globalThis.releasePanel?.update(null);
     if (chrome.runtime.lastError) return;
     if (res && res.title) {
       mediaTabMissing = false;
@@ -841,6 +845,7 @@ let lastArtwork = null;
 let lastPlayerUi = null;
 function updatePlayerUI(info) {
   if (!info) return;
+  globalThis.releasePanel?.update(info);
   const title = info.title || 'Unknown Track';
   const artist = info.artist || 'Unknown Artist';
   const hasTime = typeof info.duration === 'number' && info.duration > 0;

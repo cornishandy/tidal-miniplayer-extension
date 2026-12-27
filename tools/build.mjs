@@ -26,6 +26,9 @@ if (isRootOrAncestor || outReal === tmpdir() || outReal === realpathSync(tmpdir(
 const RUNTIME = [
   'manifest.json',
   'background.js',
+  'musicbrainz.js',
+  'lookup-worker.js',
+  'release-panel.js',
   'content.js',
   'page-bridge.js',
   'movie-sound-link.js',
@@ -110,17 +113,23 @@ for (const htmlFile of ['popup.html', 'offscreen.html']) {
   }
 }
 
-if (existsSync(outDir)) rmSync(outDir, { recursive: true });
+// Keep the permanent unpacked directory (and its Chrome ID) stable across promotions.
+// iCloud may restore numbered copies: never load or fingerprint those as runtime files.
+const everyday = outReal === join(rootReal, 'build/review-unpacked');
+if (!everyday && existsSync(outDir)) rmSync(outDir, { recursive: true });
 mkdirSync(outDir, { recursive: true });
 for (const entry of RUNTIME) {
   cpSync(join(root, entry), join(outDir, entry), {
     recursive: true,
-    filter: (src) => basename(src) !== '.DS_Store'
+    filter: (src) => basename(src) !== '.DS_Store' && !/ \d+\.[^.]+$/.test(basename(src))
   });
 }
 
 const files = {};
-for (const f of listFiles(outDir).sort()) files[relative(outDir, f)] = sha256(f);
+for (const f of listFiles(outDir).sort()) {
+  const name = relative(outDir, f);
+  if (inRuntime(name) && !/ \d+\.[^.]+$/.test(name)) files[name] = sha256(f);
+}
 const fingerprint = createHash('sha256')
   .update(Object.entries(files).map(([f, h]) => `${h}  ${f}`).join('\n'))
   .digest('hex');

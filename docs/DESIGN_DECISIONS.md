@@ -272,3 +272,8 @@ You asked for technical improvements, above all for keeping films in sync above 
 - **F-07.** Approved all three additions as opt-ins. Tight Bass uses two 100 Hz shelves at half gain, Deep Bass one at 80 Hz. Steep HPF uses a fourth-order Butterworth pair. The chart and measured cuts use the same settings as the engine. Factory and older EQ values load the original filters. No preset migration.
 - **F-08.** Bass guard is a fourth Leveler choice. Its separate flag keeps the old Leveler vocabulary valid for the Movie Sound link. Older receivers can use the original Full band and shelves. Save and Update capture the choice. Existing EQ-only presets still leave switches alone.
 - **F-09.** Keep tab capture for streaming sites. The faster in-page prototype is unverified on those services, could silence playback and requires reloading to detach. No new permissions, automatic service-specific processing or estimated live delay readout.
+
+## 1.5.16 · 2026-12-27
+
+- **R-08, R-26 and R-27** approved. Keep all EQ rows and the sticky footer. Local Signal is the default. A separate opt-in adds Album and Artist to the same space. Match the TIDAL track and duration against a MusicBrainz release before showing its tracks and credits. The artist timeline uses four lanes, a ring for the current release and individual release inspection. No new permission.
+- **B2 and K-04** await the listening pass on 1.5.16. Leave the audio path and stored presets unchanged for this baseline.

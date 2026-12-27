@@ -1,5 +1,7 @@
 // background.js - Service Worker for Tab Audio Capture, Routing, and the Stay-open window
 
+if (typeof importScripts === 'function') importScripts('musicbrainz.js', 'lookup-worker.js');
+
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 // The Stay-open window: the popup screen in a window Chrome does not auto-close.
 const FALLBACK_WINDOW_URL = 'popup.html?undocked=true';

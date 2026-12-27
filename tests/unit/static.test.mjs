@@ -45,11 +45,19 @@ test('fallback window is the working undocked popup, not the broken miniplayer p
   assert.doesNotMatch(background, /getURL\('miniplayer\.html'\)/);
 });
 
-test('no network code: the shipped scripts never contact Tidal or any server', () => {
-  for (const f of ['background.js', 'content.js', 'page-bridge.js', 'movie-sound-link.js', 'popup.js', 'offscreen.js', 'filter-modes.js', 'physics-view.js', 'pitch-shifter.worklet.js', 'dynamics.worklet.js']) {
+test('only the optional MusicBrainz worker has network code', () => {
+  for (const f of readdirSync(root).filter(f => f.endsWith('.js') && f !== 'lookup-worker.js' && !f.includes(' 2.'))) {
     const src = readFileSync(join(root, f), 'utf8');
     assert.doesNotMatch(src, /\bfetch\s*\(|XMLHttpRequest|tidal\.com\/v1|api\.tidal\.com/, `${f} contains network code`);
   }
+});
+
+test('the release worker only fetches MusicBrainz without credentials or redirects', () => {
+  const source = readFileSync(join(root, 'lookup-worker.js'), 'utf8');
+  assert.match(source, /new URL\('https:\/\/musicbrainz\.org\/ws\/2\/' \+ path\)/);
+  assert.equal(source.match(/\bfetch\(/g).length, 1);
+  assert.match(source, /credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'/);
+  assert.doesNotMatch(source, /XMLHttpRequest|api\.tidal\.com/);
 });
 
 test('retired surfaces stay out: no Playlists, Lab, header icons, floating button or dead files (decisions 2026-10-01)', () => {
@@ -167,7 +175,7 @@ test('every test browser stays isolated and silent: host blocking, no proxy and 
   }
   assert.ok(lib.indexOf('assertSilent(') > lib.indexOf('launchPersistentContext('), 'tests/browser/lib.mjs does not verify assertSilent() after launchPersistentContext()');
 
-  const playwrightLaunchers = ['run', 'glitch-check', 'movie-sound-link', 'film-tabs', 'av-sync-check', 'bass-modes']
+  const playwrightLaunchers = ['run', 'glitch-check', 'movie-sound-link', 'film-tabs', 'av-sync-check', 'bass-modes', 'releases']
     .map((n) => `tests/browser/${n}.mjs`);
   const spawnLaunchers = ['tests/browser/progress-layout.mjs'];
   const allBrowserScripts = readdirSync(join(root, 'tests/browser'))

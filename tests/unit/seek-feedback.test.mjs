@@ -556,7 +556,7 @@ function header() {
     playerTitle: el(), playerArtist: el(), playerMeta: el(), playerProgressFill: el(), playIcon: el(),
     setArtwork() {}, updatePlayerUI(info) { ctx.shown = info; }, updateEqPowerUI() {}, updateMovieModeUI() {}, physics: { updateState() {} }
   });
-  vm.runInContext(between(popup, 'function refreshTrackInfo(', 'let lastArtwork'), ctx);
+  vm.runInContext(between(popup, 'let trackRead =', 'let lastArtwork'), ctx);
   return { ctx, replies, run: (s) => vm.runInContext(s, ctx) };
 }
 
