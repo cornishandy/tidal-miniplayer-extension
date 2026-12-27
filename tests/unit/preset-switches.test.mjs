@@ -2505,41 +2505,57 @@ test('unfocused side panel follows authoritative frame.bypass and dyn.modes in b
   p.select('Flat (Bypass)');
   await p.idle();
 
-  // Another window switches from Flat (Bypass) to active preset A while panel stays unfocused.
+  // Another window switches from Flat (Bypass) to Punchy Bass & Clarity (AUTO enabled) while panel stays unfocused.
   const q = openPopup(bg);
   await q.idle();
-  q.select('A');
+  q.select('Punchy Bass & Clarity');
   await q.idle();
 
   const origSend = p.sandbox.chrome.runtime.sendMessage;
   p.sandbox.chrome.runtime.sendMessage = (msg, cb) => {
     if (msg?.type === 'GET_AUDIO_FRAME') {
-      cb({ isCapturing: true, sampleRate: 48000, bypass: false, dyn: { match: -6, limiter: 5 } });
+      cb({
+        isCapturing: true, sampleRate: 48000, bypass: false,
+        dyn: {
+          modes: { leveler: 'bass', match: true, limiter: 'fast', ceiling: 'clean' },
+          compOff: false,
+          stageOff: { hpf: false, bass: false, comp: false },
+          filterModes: { hpfSlope: 12, bassShape: 'classic' },
+          leveler: 4, match: -6, limiter: 5, ceiling: 0
+        }
+      });
       return;
     }
     return origSend(msg, cb);
   };
   p.run('isCapturingActive = true; requestAudioFrame()');
-  assert.notEqual(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)', 'live frame.bypass=false clears stale Bypassed label');
+  assert.match(p.get('sig-modes').textContent, /Bass only/, 'live frame compOff=false + modes restores Bass only label');
+  assert.equal(p.get('val-comp').textContent, '−4.0 dB', 'live frame compOff=false restores live AUTO meter');
   assert.equal(p.get('val-match').textContent, '−6.0 dB', 'live frame.bypass=false restores live MATCH meter');
   assert.equal(p.get('val-limiter').textContent, '−5.0 dB', 'live frame.bypass=false restores live limiter meter');
 
-  // Reverse direction: unfocused panel shows active preset A, another window picks Flat (Bypass).
+  // Reverse direction: unfocused panel shows active Punchy Bass & Clarity, another window picks Flat (Bypass).
   p.sandbox.chrome.runtime.sendMessage = origSend;
   p.focus();
   await p.idle();
-  assert.equal(p.state().name, 'A');
+  assert.equal(p.state().name, 'Punchy Bass & Clarity');
   q.select('Flat (Bypass)');
   await q.idle();
 
   p.sandbox.chrome.runtime.sendMessage = (msg, cb) => {
     if (msg?.type === 'GET_AUDIO_FRAME') {
-      cb({ isCapturing: true, sampleRate: 48000, bypass: true, dyn: { leveler: 0, match: 0, limiter: 0, ceiling: 0 } });
+      cb({
+        isCapturing: true, sampleRate: 48000, bypass: true,
+        input: new Array(72).fill(-20), output: new Array(72).fill(-20),
+        dyn: { modes: bg.local.dynamics, compOff: true, leveler: 0, match: 0, limiter: 0, ceiling: 0 }
+      });
       return;
     }
     return origSend(msg, cb);
   };
   p.run('isCapturingActive = true; requestAudioFrame()');
   assert.equal(p.get('sig-modes').textContent, 'Bypassed (direct pass-through)', 'live frame.bypass=true immediately reports Bypassed');
+  assert.equal(p.get('val-comp').textContent, 'off', 'live frame.bypass=true immediately marks AUTO off');
   assert.equal(p.get('val-match').textContent, 'off', 'live frame.bypass=true immediately marks MATCH off');
+  assert.equal(p.run('bandCuts.bass.state.visible'), false, 'live frame.bypass=true hides phantom red cut indicators');
 });

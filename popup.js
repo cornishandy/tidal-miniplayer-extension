@@ -275,7 +275,10 @@ function paintBandCuts() {
 
 function updateBandCuts(frame) {
   const now = Date.now();
-  const cuts = EqCuts.measure(frame, currentParams, isCapturingActive, currentMovieMode);
+  const effectiveParams = (frame && typeof frame.bypass === 'boolean')
+    ? { ...currentParams, bypass: frame.bypass }
+    : currentParams;
+  const cuts = EqCuts.measure(frame, effectiveParams, isCapturingActive, currentMovieMode);
   for (const [band, ui] of Object.entries(bandCuts)) {
     ui.state = EqCuts.smooth(ui.state, cuts[band], cutFrameAt == null ? 66 : now - cutFrameAt);
   }
@@ -355,14 +358,18 @@ const MATCH_MAX_DB = 6;
 const MATCH_SPAN_DB = MATCH_MAX_DB - MATCH_MIN_DB; // 20 dB; unity 0 dB sits at 70%
 const METER_FALL_PER_FRAME = 1.4;
 
-function isMeterStageOff(key, frameBypass = null, frameModes = null) {
+function isMeterStageOff(key, frameBypass = null, frameDyn = null) {
   const bypassed = typeof frameBypass === 'boolean'
     ? frameBypass
     : (typeof currentParams !== 'undefined' && !!currentParams.bypass);
   if (bypassed) return true;
-  if (key === 'comp') return typeof bandOff !== 'undefined' && !!bandOff.comp;
+  if (key === 'comp') {
+    if (frameDyn && typeof frameDyn.compOff === 'boolean') return frameDyn.compOff;
+    if (frameDyn?.stageOff && typeof frameDyn.stageOff.comp === 'boolean') return frameDyn.stageOff.comp;
+    return typeof bandOff !== 'undefined' && !!bandOff.comp;
+  }
   if (key === 'match') {
-    if (frameModes && typeof frameModes.match === 'boolean') return !frameModes.match;
+    if (frameDyn?.modes && typeof frameDyn.modes.match === 'boolean') return !frameDyn.modes.match;
     return typeof dynamics !== 'undefined' && !dynamics.match;
   }
   return false;
@@ -388,10 +395,9 @@ function paintMeterResting(key, m, label) {
 }
 
 function updateMeters(dyn, frameBypass = null) {
-  const frameModes = dyn && typeof dyn.modes === 'object' ? dyn.modes : null;
   for (const [key, m] of Object.entries(meters)) {
     if (!m.bar || !m.val) continue;
-    if (isMeterStageOff(key, frameBypass, frameModes)) {
+    if (isMeterStageOff(key, frameBypass, dyn)) {
       paintMeterResting(key, m, 'off');
       continue;
     }
@@ -522,19 +528,28 @@ function setSigField(key, text) {
   el.textContent = text;
 }
 
-function describeActiveModes(frameBypass = null, frameModes = null) {
+function describeActiveModes(frameBypass = null, frameDyn = null) {
   const p = getParamsFromUI();
   const bypassed = typeof frameBypass === 'boolean' ? frameBypass : !!p.bypass;
   if (bypassed) return 'Bypassed (direct pass-through)';
-  const off = typeof bandOff !== 'undefined' ? bandOff : {};
-  const d = frameModes || dynamics;
+  const localOff = typeof bandOff !== 'undefined' ? bandOff : {};
+  const stageOff = frameDyn && typeof frameDyn.stageOff === 'object' ? frameDyn.stageOff : null;
+  const hpfOff = stageOff && typeof stageOff.hpf === 'boolean' ? stageOff.hpf : !!localOff.hpf;
+  const bassOff = stageOff && typeof stageOff.bass === 'boolean' ? stageOff.bass : !!localOff.bass;
+  const compOff = (frameDyn && typeof frameDyn.compOff === 'boolean')
+    ? frameDyn.compOff
+    : (stageOff && typeof stageOff.comp === 'boolean' ? stageOff.comp : !!localOff.comp);
+  const fm = frameDyn && typeof frameDyn.filterModes === 'object' ? frameDyn.filterModes : null;
+  const hpfSlope = fm ? fm.hpfSlope : p.hpfSlope;
+  const bassShape = fm ? fm.bassShape : p.bassShape;
+  const d = (frameDyn && typeof frameDyn.modes === 'object') ? frameDyn.modes : dynamics;
   const active = [];
-  if (!off.hpf && p.hpfSlope === 24) active.push('Steep HPF');
-  if (!off.bass) {
-    if (p.bassShape === 'tight') active.push('Tight Bass');
-    else if (p.bassShape === 'deep') active.push('Deep Bass');
+  if (!hpfOff && hpfSlope === 24) active.push('Steep HPF');
+  if (!bassOff) {
+    if (bassShape === 'tight') active.push('Tight Bass');
+    else if (bassShape === 'deep') active.push('Deep Bass');
   }
-  if (!off.comp) {
+  if (!compOff) {
     if (d.bassGuard) active.push('Bass guard');
     else if (d.leveler === 'slow') active.push('Slow release');
     else if (d.leveler === 'bass') active.push('Bass only');
@@ -549,7 +564,7 @@ function updateLocalSignalCard(frame = physics.frame) {
   if (!sigEls.pill) return;
   const sum = frame && typeof physics.spectrumSummary === 'function' ? physics.spectrumSummary(frame) : null;
   const frameBypass = (frame && typeof frame.bypass === 'boolean') ? frame.bypass : null;
-  const frameModes = (frame && frame.dyn && typeof frame.dyn.modes === 'object') ? frame.dyn.modes : null;
+  const frameDyn = (frame && typeof frame.dyn === 'object') ? frame.dyn : null;
   const isBypassed = frameBypass !== null ? frameBypass : !!currentParams.bypass;
   setSigField('pill', isCapturingActive ? 'Zero network · Live' : 'Zero network · Standby');
   setSigField('engine', isCapturingActive
@@ -566,7 +581,7 @@ function updateLocalSignalCard(frame = physics.frame) {
       ? `bypass · ${fmtDb(sum.outDb)} dB`
       : `in ${fmtDb(sum.inDb)} → out ${fmtDb(sum.outDb)} dB`);
   }
-  setSigField('modes', describeActiveModes(frameBypass, frameModes));
+  setSigField('modes', describeActiveModes(frameBypass, frameDyn));
   const isFactory = factoryPresetNames.includes(currentPresetName);
   const hasSwitches = presetHasSavedSwitches(presets[currentPresetName]);
   const scope = (!isFactory && hasSwitches) ? 'EQ + switches' : 'EQ only';
