@@ -70,7 +70,7 @@ class PhysicsView {
     this.themeColors = {
       'theme-cyan': { line: '#00e5ff', glow: 'rgba(0,229,255,0.4)' },
       'theme-amber': { line: '#ff9d00', glow: 'rgba(255,157,0,0.4)' },
-      'theme-synthwave': { line: '#ff007f', glow: 'rgba(255,0,127,0.45)' },
+      'theme-synthwave': { line: '#ff5ca8', glow: 'rgba(255,92,168,0.45)' },
       'theme-matrix': { line: '#00ff66', glow: 'rgba(0,255,102,0.4)' },
       'theme-oled': { line: '#b388ff', glow: 'rgba(179,136,255,0.35)' }
     };
@@ -193,10 +193,12 @@ class PhysicsView {
         this.sampleRate = frame.sampleRate;
         this.drawBode();
       }
+      this.updateReadout();
       if (!this.animFrameId) this.animFrameId = requestAnimationFrame(() => this.renderLive());
     } else if (had || this.animFrameId) {
       if (this.animFrameId) cancelAnimationFrame(this.animFrameId);
       this.animFrameId = null;
+      this.updateReadout();
       this.drawIdle();
     }
   }
@@ -210,18 +212,42 @@ class PhysicsView {
     this.frames++;
   }
 
+  spectrumSummary(frame = this.frame) {
+    if (!frame || !frame.input || !frame.output) return null;
+    let inMax = -Infinity;
+    let outMax = -Infinity;
+    for (let i = 0; i < frame.input.length; i++) {
+      const a = frame.input[i];
+      if (Number.isFinite(a) && a > inMax) inMax = a;
+    }
+    for (let i = 0; i < frame.output.length; i++) {
+      const b = frame.output[i];
+      if (Number.isFinite(b) && b > outMax) outMax = b;
+    }
+    const rate = Number.isFinite(frame.sampleRate) && frame.sampleRate > 0 ? frame.sampleRate : this.sampleRate;
+    const rateLabel = rate >= 1000 ? `${+(rate / 1000).toFixed(1)} kHz` : `${Math.round(rate)} Hz`;
+    if (inMax <= -90 && outMax <= -90) return { rate, rateLabel, silent: true, inDb: null, outDb: null };
+    return { rate, rateLabel, silent: false, inDb: inMax, outDb: outMax };
+  }
+
   updateReadout() {
     if (!this.readoutEl) return;
-    const p = this.params;
-    const off = this.bypassOf(p);
-    const db = (v) => `${v >= 0 ? '+' : ''}${(+v).toFixed(1)}`;
-    this.readoutEl.textContent = [
-      `HPF ${off.hpf ? 'off' : `${Math.round(p.hpf || 30)}Hz`}`,
-      `Low ${off.bass ? 'off' : db(p.bass || 0)}`,
-      `Mid ${off.mid ? 'off' : db(p.mid || 0)}`,
-      `Hi ${off.high ? 'off' : db(p.high || 0)}`,
-      `Vol ${off.gain ? 'off' : `${Math.round((p.gain || 1) * 100)}%`}`
-    ].join(' · ');
+    const fmtDb = (v) => `${v < -0.05 ? '−' : ''}${Math.abs(v).toFixed(1)}`;
+    let next;
+    if (!this.isCapturing) {
+      next = 'EQ off · ready';
+    } else if (!this.frame) {
+      next = 'waiting for audio…';
+    } else {
+      const s = this.spectrumSummary(this.frame);
+      next = !s ? 'waiting for audio…'
+        : s.silent ? `${s.rateLabel} · silent`
+        : `${s.rateLabel} · spec ${fmtDb(s.inDb)} → ${fmtDb(s.outDb)} dB`;
+    }
+    if (this._lastReadout !== next) {
+      this._lastReadout = next;
+      this.readoutEl.textContent = next;
+    }
   }
 
   syncTheme() {
@@ -253,7 +279,7 @@ class PhysicsView {
     ctx.stroke();
     if (withLabels) {
       ctx.font = '8px sans-serif';
-      ctx.fillStyle = '#666';
+      ctx.fillStyle = '#8e8e9c';
       ctx.textAlign = 'center';
       for (const f of [20, 60, 200, 1000, 5000, 20000]) {
         const x = this.xOf(f, w);
@@ -284,7 +310,7 @@ class PhysicsView {
     ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(0, h - 8); ctx.lineTo(w, h - 8); ctx.stroke();
     ctx.font = '9px sans-serif';
-    ctx.fillStyle = '#6a6a76';
+    ctx.fillStyle = '#8e8e9c';
     ctx.textAlign = 'center';
     ctx.fillText(this.isCapturing ? 'waiting for audio…' : 'LIVE · EQ is off, nothing is being processed', w / 2, h / 2 + 3);
   }
@@ -354,7 +380,7 @@ class PhysicsView {
     ctx.beginPath(); ctx.moveTo(0, zeroY); ctx.lineTo(w, zeroY); ctx.stroke();
     ctx.font = '8px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillStyle = '#555';
+    ctx.fillStyle = '#8e8e9c';
     ctx.fillText('0 dB', 3, zeroY - 3);
 
     // |H(f)| in dB of the stages as offscreen.js builds them: HPF (Q 0.707, which Web Audio reads in dB), low shelf

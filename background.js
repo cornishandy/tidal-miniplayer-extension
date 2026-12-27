@@ -1696,6 +1696,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'RESET_MODES': {
+          const result = await enqueuePresetWrite(async () => {
+            const admit = await admitWrite(message);
+            if (admit.refusal) return admit.refusal;
+            const data = await chrome.storage.local.get('currentParams');
+            const clean = paramsWithoutDynamics(data.currentParams || {});
+            delete clean.hpfSlope;
+            delete clean.bassShape;
+            const dyn = { ...DEFAULT_DYNAMICS };
+            // Reset only mode switches (HPF slope, Bass shape, dynamics) to 1.4.0 defaults.
+            // Never mutates saved presets, EQ slider values, or Flat's bypass flag.
+            await chrome.storage.local.set({ currentParams: clean, dynamics: dyn, ...admit.stamp });
+            const open = await isOffscreenOpen();
+            const offscreen = open ? await tellOffscreen(clean, dyn) : null;
+            return { ...await readPresetSnapshot(), applied: !!(offscreen && offscreen.ok), offscreen };
+          });
+          sendResponse(result);
+          break;
+        }
+
         case 'RESET_DEFAULT_PRESETS': {
           const result = await enqueuePresetWrite(async () => {
             const admit = await admitWrite(message);

@@ -1,4 +1,5 @@
-/* themes.css - Visual Themes for Tidal Mini-Player & Audio Engine */
+/* themes.css - Visual Themes for Tidal Mini-Player & Audio Engine
+ * All text, muted, accent, and badge pairs meet WCAG 2.1 AA (>= 4.5:1) against every surface. */
 
 :root {
   --bg-primary: #121216;
@@ -8,7 +9,7 @@
   --accent: #00e5ff;
   --accent-glow: rgba(0, 229, 255, 0.35);
   --text-main: #ffffff;
-  --text-muted: #888888;
+  --text-muted: #9696a4;
   --border-color: rgba(255, 255, 255, 0.08);
 }
 
@@ -21,7 +22,7 @@ body.theme-amber {
   --accent: #ff9d00;
   --accent-glow: rgba(255, 157, 0, 0.4);
   --text-main: #f5f5f7;
-  --text-muted: #9e9a93;
+  --text-muted: #a8a39b;
   --border-color: rgba(255, 157, 0, 0.15);
 }
 
@@ -31,11 +32,11 @@ body.theme-synthwave {
   --bg-secondary: #1a122c;
   --bg-card: rgba(255, 0, 128, 0.06);
   --bg-surface: #23163b;
-  --accent: #ff007f;
-  --accent-glow: rgba(255, 0, 127, 0.45);
+  --accent: #ff5ca8;
+  --accent-glow: rgba(255, 92, 168, 0.45);
   --text-main: #ffffff;
   --text-muted: #b49ecc;
-  --border-color: rgba(255, 0, 128, 0.2);
+  --border-color: rgba(255, 92, 168, 0.22);
 }
 
 /* 3. Matrix / Terminal Hacker (Phosphor Green & Deep Black) */
@@ -47,7 +48,7 @@ body.theme-matrix {
   --accent: #00ff66;
   --accent-glow: rgba(0, 255, 102, 0.4);
   --text-main: #d0ffd9;
-  --text-muted: #5e8f69;
+  --text-muted: #79b386;
   --border-color: rgba(0, 255, 102, 0.2);
 }
 
@@ -60,6 +61,6 @@ body.theme-oled {
   --accent: #b388ff;
   --accent-glow: rgba(179, 136, 255, 0.35);
   --text-main: #f0f0f5;
-  --text-muted: #737385;
+  --text-muted: #9494a8;
   --border-color: rgba(255, 255, 255, 0.08);
 }

@@ -731,18 +731,30 @@ function openPopup(bg, search = '') {
       el.value = value;
       el.oninput({ target: el });
     },
-    remove() { get('btn-delete-preset').onclick(); },
+    remove() {
+      get('btn-delete-preset').onclick();
+      if (!get('preset-inline-bar').hidden) get('preset-inline-confirm').onclick();
+    },
     releaseAll(type) {
       const mine = replies.filter((r) => r.type === type);
       for (const r of mine) replies.splice(replies.indexOf(r), 1);
       for (const r of mine) r.deliver();
     },
     save(name) {
-      sandbox.saveName = name;
       get('btn-save-preset').onclick();
+      if (!get('preset-inline-bar').hidden) {
+        get('preset-inline-input').value = name || 'Saved test';
+        get('preset-inline-confirm').onclick();
+      }
     },
     update() { get('btn-update-preset').onclick(); },
-    reset() { get('btn-reset-defaults').onclick(); },
+    reset() {
+      get('btn-reset-defaults').onclick();
+      if (!get('preset-inline-bar').hidden) get('preset-inline-confirm').onclick();
+    },
+    resetModes() {
+      get('btn-reset-modes').onclick();
+    },
     release(type) {
       const i = replies.findIndex((r) => r.type === type);
       assert.ok(i >= 0, 'held reply ' + type);
@@ -2265,4 +2277,94 @@ test('rapid slider drags coalesce to 60 ms leading+trailing sends and always flu
   await p.idle();
   assert.equal(bg.local.presets['Coalesced drag'].bass, 11);
   assert.equal(bg.local.currentParams.bass, 11);
+});
+
+test('2B RESET_MODES resets only HPF slope, Bass shape and dynamics to 1.4.0 defaults without touching sliders or saved presets', async () => {
+  const bg = await seedSurfaces();
+  const p = openPopup(bg);
+  await p.idle();
+
+  // seedSurfaces() seeds non-default dynamics, so Modes Reset starts visible; resetting modes hides it.
+  assert.equal(p.get('btn-reset-modes').hidden, false, 'Modes Reset starts visible when seeded dynamics differ from 1.4.0');
+  p.resetModes();
+  await p.idle();
+  assert.equal(p.get('btn-reset-modes').hidden, true, 'Modes Reset hides at 1.4.0 defaults');
+
+  // Set non-default EQ sliders + non-default modes and save as an EQ + switches custom preset.
+  p.slider('bass', 14);
+  p.advance(60);
+  p.mode('hpf', '24');
+  p.mode('bass', 'tight');
+  p.mode('leveler', 'guard');
+  p.mode('limiter', 'lookahead');
+  p.mode('ceiling', 'warm');
+  p.save('My Modes');
+  await p.idle();
+
+  const savedSnapshot = JSON.stringify(bg.local.presets['My Modes']);
+  assert.equal(p.get('btn-reset-modes').hidden, false, 'Modes Reset appears when non-default modes are active');
+
+  // Click Reset modes: only modes return to 1.4.0 defaults; bass slider stays 14; saved preset untouched; preset truthfully Modified.
+  p.resetModes();
+  await p.idle();
+  assert.equal(p.get('btn-reset-modes').hidden, true, 'Modes Reset hides once back at 1.4.0 defaults');
+  assert.equal(bg.local.currentParams.bass, 14, 'EQ slider values stay untouched');
+  assert.equal(bg.local.currentParams.hpfSlope, undefined, 'HPF slope returns to 1.4.0 default');
+  assert.equal(bg.local.currentParams.bassShape, undefined, 'Bass shape returns to 1.4.0 default');
+  assert.deepEqual(bg.local.dynamics, { leveler: 'full', match: false, limiter: 'fast', ceiling: 'clean' });
+  assert.equal(JSON.stringify(bg.local.presets['My Modes']), savedSnapshot, 'saved presets are never modified (R-07)');
+  assert.equal(p.get('preset-status-badge').textContent, '● Modified', 'EQ + switches preset truthfully marks Modified');
+  assert.equal(p.get('btn-update-preset').style.display, 'inline-block', 'Update remains available');
+
+  // Flat (Bypass) stays bypassed when RESET_MODES resets only dynamics.
+  p.select('Flat (Bypass)');
+  await p.idle();
+  p.mode('ceiling', 'warm');
+  await p.idle();
+  assert.equal(bg.local.currentParams.bypass, true);
+  p.resetModes();
+  await p.idle();
+  assert.equal(bg.local.currentParams.bypass, true, 'RESET_MODES preserves Flat bypass');
+  assert.equal(bg.local.dynamics.ceiling, 'clean');
+});
+
+test('1A inline bar cancels cleanly without writing and blocks factory names while keeping the input open', async () => {
+  const bg = await seedSurfaces();
+  const p = openPopup(bg);
+  await p.idle();
+
+  // Open Save inline bar, attempt factory name -> stays open with hint, nothing saved.
+  p.get('btn-save-preset').onclick();
+  assert.equal(p.get('preset-inline-bar').hidden, false);
+  assert.equal(p.get('preset-picker').hidden, true);
+  p.get('preset-inline-input').value = 'Flat (Bypass)';
+  p.get('preset-inline-confirm').onclick();
+  await p.idle();
+  assert.equal(p.get('preset-inline-bar').hidden, false, 'factory-name rejection keeps inline bar open to edit');
+  assert.match(p.get('hint').textContent, /default preset/i);
+
+  // Cancel closes inline bar and restores picker with zero writes.
+  p.get('preset-inline-cancel').onclick();
+  assert.equal(p.get('preset-inline-bar').hidden, true);
+  assert.equal(p.get('preset-picker').hidden, false);
+  assert.equal(p.sent.filter((m) => m.type === 'SAVE_PRESET').length, 0);
+});
+
+test('M-01 Mini bar scrim appears only for fresh (<10 s) minibarHint and ignores stale hints', async () => {
+  const bg = await seedSurfaces();
+  // Stale hint (>10 s old) must NOT open the scrim (start with scrim hidden as in popup.html).
+  bg.local.minibarHint = Date.now() - 25000;
+  const stalePanel = openPopup(bg, '?panel=1');
+  stalePanel.get('minibar-scrim').hidden = true;
+  await stalePanel.idle();
+  assert.equal(stalePanel.get('minibar-scrim').hidden, true, 'stale minibarHint (>10 s) never opens scrim');
+
+  // Fresh hint (<10 s old) opens the scrim and auto-dismisses after 8 s.
+  bg.local.minibarHint = Date.now();
+  const freshPanel = openPopup(bg, '?panel=1');
+  freshPanel.get('minibar-scrim').hidden = true;
+  await freshPanel.idle();
+  assert.equal(freshPanel.get('minibar-scrim').hidden, false, 'fresh minibarHint shows click-anywhere scrim');
+  freshPanel.advance(8000);
+  assert.equal(freshPanel.get('minibar-scrim').hidden, true, 'scrim auto-dismisses after 8 s');
 });

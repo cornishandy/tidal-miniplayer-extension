@@ -41,6 +41,7 @@ const isPanel = query.get('panel') === '1';       // Chrome's side panel (Stay o
 const isLongLived = isUndocked || isPanel;        // documents that survive clicks elsewhere
 // Share the responsive panel layout with the fallback window; lifecycle flags stay distinct.
 if (isLongLived) document.body.classList.add('panel');
+if (isUndocked) document.body.classList.add('undocked');
 
 const THEMES = ['theme-cyan', 'theme-amber', 'theme-synthwave', 'theme-matrix', 'theme-oled'];
 
@@ -167,10 +168,17 @@ const eqPowerStatusBadge = document.getElementById('eq-power-status-badge');
 const btnMovieMode = document.getElementById('btn-movie-mode');
 const movieStatusLine = document.getElementById('movie-status-line');
 const presetSelect = document.getElementById('preset-select');
+const presetPicker = document.getElementById('preset-picker');
+const presetInlineBar = document.getElementById('preset-inline-bar');
+const presetInlinePrompt = document.getElementById('preset-inline-prompt');
+const presetInlineInput = document.getElementById('preset-inline-input');
+const presetInlineConfirm = document.getElementById('preset-inline-confirm');
+const presetInlineCancel = document.getElementById('preset-inline-cancel');
 const btnPrevPreset = document.getElementById('btn-prev-preset');
 const btnNextPreset = document.getElementById('btn-next-preset');
 const presetStatusBadge = document.getElementById('preset-status-badge');
 const presetSwitchLabel = document.getElementById('preset-switch-label');
+const btnResetModes = document.getElementById('btn-reset-modes');
 const btnUpdatePreset = document.getElementById('btn-update-preset');
 const btnSavePreset = document.getElementById('btn-save-preset');
 const btnDeletePreset = document.getElementById('btn-delete-preset');
@@ -179,6 +187,17 @@ const toggleStayOpen = document.getElementById('toggle-stay-open');
 const themeDots = document.getElementById('theme-dots');
 const btnMinibar = document.getElementById('btn-minibar');
 const hintEl = document.getElementById('hint');
+const minibarScrim = document.getElementById('minibar-scrim');
+const btnMinibarScrimCancel = document.getElementById('btn-minibar-scrim-cancel');
+const sigEls = {
+  pill: document.getElementById('sig-status-pill'),
+  engine: document.getElementById('sig-engine'),
+  buffer: document.getElementById('sig-buffer'),
+  spectrum: document.getElementById('sig-spectrum'),
+  modes: document.getElementById('sig-modes'),
+  preset: document.getElementById('sig-preset')
+};
+const sigLast = {};
 
 // DOM: sliders and values
 const sliderBass = document.getElementById('slider-bass');
@@ -206,7 +225,7 @@ const modeLimiter = document.getElementById('mode-limiter');
 const modeCeiling = document.getElementById('mode-ceiling');
 const meters = {
   comp: { bar: document.getElementById('meter-comp'), val: document.getElementById('val-comp'), shown: 0 },
-  match: { bar: document.getElementById('meter-match'), val: document.getElementById('val-match'), shown: 0 },
+  match: { bar: document.getElementById('meter-match'), val: document.getElementById('val-match'), shown: 0, shownSigned: 0 },
   limiter: { bar: document.getElementById('meter-limiter'), val: document.getElementById('val-limiter'), shown: 0 },
   ceiling: { bar: document.getElementById('meter-ceiling'), val: document.getElementById('val-ceiling'), shown: 0 }
 };
@@ -293,6 +312,7 @@ function requestAudioFrame() {
       physics.setFrame(null);
       updateMeters(null);
       updateBandCuts(null);
+      if (typeof updateLocalSignalCard === 'function') updateLocalSignalCard(null);
       consecutiveFrameMisses += 1;
       if (consecutiveFrameMisses >= 2) {
         consecutiveFrameMisses = 0;
@@ -304,6 +324,7 @@ function requestAudioFrame() {
     physics.setFrame(res);
     updateMeters(res.dyn || null);
     updateBandCuts(res);
+    if (typeof updateLocalSignalCard === 'function') updateLocalSignalCard(res);
   });
 }
 function startFrames() {
@@ -322,39 +343,104 @@ function stopFrames() {
   physics.setFrame(null);
   updateMeters(null);
   updateBandCuts(null);
+  if (typeof updateLocalSignalCard === 'function') updateLocalSignalCard(null);
 }
 
 // ---------- Dynamics meters ----------
-// Each bar is how much that stage is turning the music down right now, full at 12 dB (the match bar: the size of its
-// trim, signed in the figure). The figure is the true reading and keeps counting past 12 dB; so does the screen-reader
-// text, while aria-valuenow stays inside the declared 0 to 12 (1.5.8). Values fall at about 20 dB/s on screen so short
-// limiter hits stay visible.
+// 2B: signed asymmetric -14..+6 dB MATCH bar (unity tick at 70%), explicit "off" when AUTO/MATCH bypassed.
 const METER_MAX_DB = 12;
+const MATCH_MIN_DB = -14;
+const MATCH_MAX_DB = 6;
+const MATCH_SPAN_DB = MATCH_MAX_DB - MATCH_MIN_DB; // 20 dB; unity 0 dB sits at 70%
 const METER_FALL_PER_FRAME = 1.4;
+
+function isMeterStageOff(key) {
+  if (key === 'comp') return typeof bandOff !== 'undefined' && !!bandOff.comp;
+  if (key === 'match') return typeof dynamics !== 'undefined' && !dynamics.match;
+  return false;
+}
+
+function paintMeterResting(key, m, label) {
+  if (m.idle === label) return;
+  m.shown = 0;
+  m.shownSigned = 0;
+  m.idle = label;
+  m.lastTransform = 'scaleX(0)';
+  m.lastBand = 0;
+  m.lastBoost = false;
+  m.lastNow = '0';
+  m.lastText = label;
+  m.bar.firstElementChild.style.transform = 'scaleX(0)';
+  m.bar.classList.remove('warn', 'heavy', 'boost');
+  m.bar.setAttribute('aria-valuenow', '0');
+  if (label === 'off') m.bar.setAttribute('aria-valuetext', 'off');
+  else m.bar.removeAttribute('aria-valuetext');
+  m.val.textContent = label;
+  m.val.classList.add('idle');
+}
+
 function updateMeters(dyn) {
   for (const [key, m] of Object.entries(meters)) {
     if (!m.bar || !m.val) continue;
+    if (isMeterStageOff(key)) {
+      paintMeterResting(key, m, 'off');
+      continue;
+    }
     if (!dyn) {
-      if (m.idle !== true) {
-        m.shown = 0;
-        m.idle = true;
-        m.lastTransform = 'scaleX(0)';
-        m.lastBand = 0;
-        m.lastNow = '0';
-        m.lastText = 'idle';
-        m.bar.firstElementChild.style.transform = 'scaleX(0)';
-        m.bar.classList.remove('warn', 'heavy');
-        m.bar.setAttribute('aria-valuenow', '0');
-        m.bar.removeAttribute('aria-valuetext');
-        m.val.textContent = 'idle';
-        m.val.classList.add('idle');
-      }
+      paintMeterResting(key, m, 'idle');
       continue;
     }
     const raw = Number(dyn[key === 'comp' ? 'leveler' : key]) || 0;
+    if (key === 'match') {
+      const prev = Number(m.shownSigned) || 0;
+      const sameSign = (raw >= 0 && prev >= 0) || (raw <= 0 && prev <= 0);
+      if (!sameSign || Math.abs(raw) >= Math.abs(prev) - METER_FALL_PER_FRAME) {
+        m.shownSigned = raw;
+      } else {
+        m.shownSigned = prev > 0 ? Math.max(0, prev - METER_FALL_PER_FRAME) : Math.min(0, prev + METER_FALL_PER_FRAME);
+      }
+      const clamped = Math.max(MATCH_MIN_DB, Math.min(MATCH_MAX_DB, m.shownSigned));
+      let tf = 'scaleX(0)';
+      if (clamped < -0.02) {
+        const startPct = ((clamped - MATCH_MIN_DB) / MATCH_SPAN_DB) * 100;
+        const span = Math.abs(clamped) / MATCH_SPAN_DB;
+        tf = `translateX(${startPct.toFixed(2)}%) scaleX(${span.toFixed(3)})`;
+      } else if (clamped > 0.02) {
+        const span = clamped / MATCH_SPAN_DB;
+        tf = `translateX(70%) scaleX(${span.toFixed(3)})`;
+      }
+      if (m.lastTransform !== tf) {
+        m.lastTransform = tf;
+        m.bar.firstElementChild.style.transform = tf;
+      }
+      const isBoost = clamped > 0.05;
+      const band = clamped <= -8 ? 2 : (clamped <= -3 ? 1 : 0);
+      if (m.lastBand !== band || m.lastBoost !== isBoost) {
+        m.lastBand = band;
+        m.lastBoost = isBoost;
+        m.bar.classList.toggle('boost', isBoost);
+        m.bar.classList.toggle('warn', !isBoost && band === 1);
+        m.bar.classList.toggle('heavy', !isBoost && band === 2);
+      }
+      const nowStr = clamped.toFixed(1);
+      if (m.lastNow !== nowStr) {
+        m.lastNow = nowStr;
+        m.bar.setAttribute('aria-valuenow', nowStr);
+      }
+      const text = `${m.shownSigned > 0.05 ? '+' : m.shownSigned < -0.05 ? '−' : ''}${Math.abs(m.shownSigned).toFixed(1)} dB`;
+      if (m.lastText !== text) {
+        m.lastText = text;
+        m.val.textContent = text;
+        m.bar.setAttribute('aria-valuetext', text);
+      }
+      if (m.idle !== false) {
+        m.idle = false;
+        m.val.classList.remove('idle');
+      }
+      continue;
+    }
+
     const size = Math.abs(raw);
-    // The figure shows the same held, slowly falling value as the bar (1.5.13); it used to show the instant reading,
-    // so after a short limiter hit the bar still stood at 6 dB while the figure already said 0.0 dB.
     if (size >= m.shown - METER_FALL_PER_FRAME) { m.shown = size; m.sign = raw < 0 ? -1 : 1; }
     else m.shown -= METER_FALL_PER_FRAME;
     const scale = Math.max(0, Math.min(1, m.shown / METER_MAX_DB));
@@ -374,8 +460,8 @@ function updateMeters(dyn) {
       m.lastNow = nowStr;
       m.bar.setAttribute('aria-valuenow', nowStr);
     }
-    const signed = key === 'match' ? (m.sign || 1) * m.shown : -m.shown;
-    const text = `${signed > 0.05 ? '+' : signed < -0.05 ? '−' : ''}${Math.abs(signed).toFixed(1)} dB`;
+    const signed = -m.shown;
+    const text = `${signed < -0.05 ? '−' : ''}${Math.abs(signed).toFixed(1)} dB`;
     if (m.lastText !== text) {
       m.lastText = text;
       m.val.textContent = text;
@@ -389,6 +475,14 @@ function updateMeters(dyn) {
   if (dyn && dyn.available === false && !dynUnavailableTold) {
     dynUnavailableTold = true;
     showHint('Some audio options are unavailable. The EQ uses the original stage where needed.', 8000);
+  }
+}
+
+function syncMeterBypassLabels() {
+  for (const [key, m] of Object.entries(meters)) {
+    if (!m.bar || !m.val) continue;
+    if (isMeterStageOff(key)) paintMeterResting(key, m, 'off');
+    else if (!isCapturingActive) paintMeterResting(key, m, 'idle');
   }
 }
 
@@ -409,6 +503,52 @@ function applyDynamicsToUI() {
   if (modeLimiter) modeLimiter.value = dynamics.limiter;
   if (modeCeiling) modeCeiling.value = dynamics.ceiling;
   renderBandTags();
+}
+
+// ---------- Side panel Local Signal card (3A-local, strictly measurable local values, no F-09 delay guess) ----------
+function setSigField(key, text) {
+  const el = sigEls[key];
+  if (!el || sigLast[key] === text) return;
+  sigLast[key] = text;
+  el.textContent = text;
+}
+
+function describeActiveModes() {
+  const active = [];
+  const p = getParamsFromUI();
+  if (p.hpfSlope === 24) active.push('Steep HPF');
+  if (p.bassShape === 'tight') active.push('Tight Bass');
+  else if (p.bassShape === 'deep') active.push('Deep Bass');
+  if (dynamics.bassGuard) active.push('Bass guard');
+  else if (dynamics.leveler === 'slow') active.push('Slow release');
+  else if (dynamics.leveler === 'bass') active.push('Bass only');
+  if (dynamics.match) active.push('MATCH on');
+  if (dynamics.limiter === 'lookahead') active.push('Look-ahead');
+  if (dynamics.ceiling === 'warm') active.push('Warm ceiling');
+  return active.length ? active.join(' · ') : '1.4.0 defaults';
+}
+
+function updateLocalSignalCard(frame = physics.frame) {
+  if (!sigEls.pill) return;
+  const sum = frame && typeof physics.spectrumSummary === 'function' ? physics.spectrumSummary(frame) : null;
+  setSigField('pill', isCapturingActive ? 'Zero network · Live' : 'Zero network · Standby');
+  setSigField('engine', isCapturingActive
+    ? `${sum ? sum.rateLabel : `${+(physics.sampleRate / 1000).toFixed(1)} kHz`} · Stereo · Active`
+    : 'Standby (EQ off)');
+  setSigField('buffer', currentMovieMode ? 'Movie (low-delay)' : 'Music (playback)');
+  if (!isCapturingActive || !sum) {
+    setSigField('spectrum', 'idle');
+  } else if (sum.silent) {
+    setSigField('spectrum', 'silent');
+  } else {
+    const fmtDb = (v) => `${v < -0.05 ? '−' : ''}${Math.abs(v).toFixed(1)}`;
+    setSigField('spectrum', `in ${fmtDb(sum.inDb)} → out ${fmtDb(sum.outDb)} dB`);
+  }
+  setSigField('modes', describeActiveModes());
+  const isFactory = factoryPresetNames.includes(currentPresetName);
+  const hasSwitches = presetHasSavedSwitches(presets[currentPresetName]);
+  const scope = (!isFactory && hasSwitches) ? 'EQ + switches' : 'EQ only';
+  setSigField('preset', `${scope} · ${currentPresetName}`);
 }
 
 function noteSurfaceEdit() {
@@ -461,12 +601,32 @@ if (footEl && typeof ResizeObserver === 'function') new ResizeObserver(syncHintD
 function showHint(text, ms = 4000) {
   if (!hintEl) return;
   clearTimeout(hintHideTimer);
-  hintEl.classList.remove('transport-hint');
+  hintEl.classList.remove('transport-hint', 'error');
+  if (typeof hintEl.setAttribute === 'function') hintEl.setAttribute('role', 'status');
   hintEl.textContent = text;
   hintEl.hidden = !text;
   if (text && ms) hintHideTimer = setTimeout(() => { hintEl.hidden = true; }, ms);
 }
 let hintHideTimer = null;
+
+function showErrorBanner(text) {
+  if (!hintEl) return;
+  clearTimeout(hintHideTimer);
+  hintEl.classList.remove('transport-hint');
+  hintEl.classList.add('error');
+  if (typeof hintEl.setAttribute === 'function') hintEl.setAttribute('role', 'alert');
+  hintEl.textContent = '';
+  const msg = document.createElement('span');
+  msg.textContent = text;
+  const dismiss = document.createElement('button');
+  dismiss.type = 'button';
+  dismiss.className = 'hint-dismiss';
+  dismiss.textContent = 'Dismiss';
+  dismiss.onclick = () => { hintEl.hidden = true; hintEl.classList.remove('error'); };
+  hintEl.appendChild(msg);
+  hintEl.appendChild(dismiss);
+  hintEl.hidden = false;
+}
 
 // Stay-open window only: size the window to its content. (Chrome sizes the toolbar popup itself.)
 function fitUndockedWindow() {
@@ -566,13 +726,16 @@ chrome.runtime.sendMessage({ type: 'GET_STATE' }, (response) => {
   watchPresetView();
 
   if (query.get('minibar') === '1') {
-    showMinibarPulseHint('Click "Mini bar" here to float it. Chrome only lets it open from this window, and it stays as long as this window is open.', 8000);
+    showMinibarScrim('Click "Mini bar" here to float it. Chrome only lets it open from this window, and it stays as long as this window is open.');
   }
   if (isPanel) {
     chrome.storage.local.get('minibarHint', (d) => {
       if (!d.minibarHint) return;
+      const ts = Number(d.minibarHint);
       chrome.storage.local.remove('minibarHint');
-      showMinibarPulseHint('Click "Mini bar" here to float it. It stays as long as this panel is open.', 8000);
+      if (Number.isFinite(ts) && Date.now() - ts < 10000) {
+        showMinibarScrim('Click "Mini bar" here to float it. It stays as long as this panel is open.');
+      }
     });
   }
 });
@@ -580,8 +743,11 @@ chrome.runtime.sendMessage({ type: 'GET_STATE' }, (response) => {
 if (isPanel && chrome.storage?.onChanged?.addListener) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.minibarHint?.newValue) {
+      const ts = Number(changes.minibarHint.newValue);
       chrome.storage.local.remove('minibarHint');
-      showMinibarPulseHint('Click "Mini bar" here to float it. It stays as long as this panel is open.', 8000);
+      if (Number.isFinite(ts) && Date.now() - ts < 10000) {
+        showMinibarScrim('Click "Mini bar" here to float it. It stays as long as this panel is open.');
+      }
     }
   });
 }
@@ -1002,6 +1168,7 @@ function updateMovieModeUI(res, { checkSavedPitch = false } = {}) {
     movieAlertText = '';
   }
   syncMoviePresentation();
+  updateLocalSignalCard();
   if (currentMovieMode && (!wasMovie || checkSavedPitch)) {
     const savedSt = sliderPitch ? (parseFloat(sliderPitch.value) || 0) : 0;
     if (Math.abs(savedSt) >= 0.05 && !bandOff.pitch) {
@@ -1027,6 +1194,7 @@ function updateEqPowerUI(active, tabTitle) {
     eqPowerStatusBadge.title = '';
   }
   if (minibar.win) renderMinibarEq();
+  updateLocalSignalCard();
 }
 
 function handleToggleEqPower() {
@@ -1048,7 +1216,7 @@ function handleToggleEqPower() {
       } else {
         updateEqPowerUI(false);
         if (!err && res && 'movieMode' in res) updateMovieModeUI(res);
-        alert((!err && res?.error) || err?.message || 'Could not attach to the audio tab. Make sure Tidal or a music tab is open.');
+        showErrorBanner((!err && res?.error) || err?.message || 'Could not attach to the audio tab. Make sure Tidal or a music tab is open.');
       }
     });
   } else {
@@ -1087,6 +1255,38 @@ if (btnMovieMode) {
 toggleEqPower.onchange = () => handleToggleEqPower();
 
 // ---------- Stay open / mini bar ----------
+let minibarScrimTimer = null;
+function hideMinibarScrim() {
+  clearTimeout(minibarScrimTimer);
+  minibarScrimTimer = null;
+  if (minibarScrim) minibarScrim.hidden = true;
+}
+
+function showMinibarScrim(fallbackHintText) {
+  showMinibarPulseHint(fallbackHintText, 8000);
+  if (!isLongLived || !minibarScrim || minibar.win) return;
+  clearTimeout(minibarScrimTimer);
+  minibarScrim.hidden = false;
+  minibarScrimTimer = setTimeout(hideMinibarScrim, 8000);
+}
+
+if (minibarScrim) {
+  minibarScrim.onclick = (e) => {
+    if (btnMinibarScrimCancel && (e.target === btnMinibarScrimCancel || btnMinibarScrimCancel.contains(e.target))) {
+      hideMinibarScrim();
+      return;
+    }
+    hideMinibarScrim();
+    openMinibar();
+  };
+}
+if (btnMinibarScrimCancel) {
+  btnMinibarScrimCancel.onclick = (e) => {
+    e.stopPropagation();
+    hideMinibarScrim();
+  };
+}
+
 function showMinibarPulseHint(text, ms = 8000) {
   if (!btnMinibar) return;
   btnMinibar.classList.remove('pulse');
@@ -1338,6 +1538,17 @@ function updatePresetButtonsVisibility() {
   checkPresetModificationState();
 }
 
+function hasNonDefaultModes() {
+  const p = getParamsFromUI();
+  return p.hpfSlope === 24 ||
+    p.bassShape === 'tight' || p.bassShape === 'deep' ||
+    !!dynamics.bassGuard ||
+    dynamics.leveler !== 'full' ||
+    !!dynamics.match ||
+    dynamics.limiter !== 'fast' ||
+    dynamics.ceiling !== 'clean';
+}
+
 function checkPresetModificationState() {
   if (!activePresetBaseline || !presetStatusBadge) return;
   const currentUI = getParamsFromUI();
@@ -1365,6 +1576,7 @@ function checkPresetModificationState() {
   presetStatusBadge.className = isModified ? 'preset-badge-modified' : 'preset-badge-saved';
   presetStatusBadge.textContent = isModified ? '● Modified' : '● Saved';
   btnUpdatePreset.style.display = (!isFactory && (isModified || !hasSwitches)) ? 'inline-block' : 'none';
+  if (btnResetModes) btnResetModes.hidden = !hasNonDefaultModes();
 
   const kind = isFactory ? 'factory' : (hasSwitches ? 'saved' : 'custom');
   if (presetSwitchLabel) {
@@ -1374,6 +1586,7 @@ function checkPresetModificationState() {
   if (btnResetDefaults) {
     btnResetDefaults.title = (!isFactory && hasSwitches) ? RESET_TITLE_SWITCHES : RESET_TITLE_VALUES;
   }
+  updateLocalSignalCard();
 }
 
 const STALE_VIEW_HINT = 'Another window changed your presets, so this one has been refreshed. Please try again.';
@@ -1418,7 +1631,7 @@ function mayPaint(res, gen, editAtSend) {
 }
 
 function presetOpButtons() {
-  return [btnSavePreset, btnUpdatePreset, btnDeletePreset, btnResetDefaults, btnPrevPreset, btnNextPreset];
+  return [btnResetModes, btnSavePreset, btnUpdatePreset, btnDeletePreset, btnResetDefaults, btnPrevPreset, btnNextPreset];
 }
 
 function presetEditControls() {
@@ -1431,6 +1644,7 @@ function presetEditControls() {
 // (1.5.14). It goes back when the controls do, unless the user has moved on.
 let keyboardWasOn = null;
 function lockPresetOps() {
+  if (typeof closePresetInlineBar === 'function') closePresetInlineBar({ restoreFocus: false });
   const controls = presetEditControls();
   if (presetOpsInFlight === 0) keyboardWasOn = controls.includes(document.activeElement) ? document.activeElement : null;
   presetOpsInFlight += 1;
@@ -1608,23 +1822,129 @@ function stepPreset(direction) {
 btnPrevPreset.onclick = () => { if (!btnPrevPreset.disabled) stepPreset(-1); };
 btnNextPreset.onclick = () => { if (!btnNextPreset.disabled) stepPreset(1); };
 
+// Zero-shift inline bar replacing native prompt/confirm dialogs (1A, 0.0 px popup height change).
+let inlineBarAction = null;
+let inlineBarTrigger = null;
+
+function closePresetInlineBar({ restoreFocus = true } = {}) {
+  inlineBarAction = null;
+  const trigger = inlineBarTrigger;
+  inlineBarTrigger = null;
+  if (presetInlineBar) presetInlineBar.hidden = true;
+  if (presetPicker) presetPicker.hidden = false;
+  if (restoreFocus && trigger && typeof trigger.focus === 'function' && trigger.offsetParent !== null) {
+    trigger.focus({ preventScroll: true });
+  }
+}
+
+function openPresetInlineBar({ mode, promptText, defaultValue, confirmLabel, danger = false, trigger, onConfirm }) {
+  if (!presetInlineBar || !presetPicker || !presetInlineConfirm) return;
+  inlineBarAction = onConfirm;
+  inlineBarTrigger = trigger || null;
+  presetPicker.hidden = true;
+  presetInlineBar.hidden = false;
+  if (presetInlinePrompt) {
+    presetInlinePrompt.hidden = mode !== 'input' ? false : true;
+    presetInlinePrompt.textContent = promptText || '';
+  }
+  if (presetInlineInput) {
+    presetInlineInput.hidden = mode !== 'input';
+    if (mode === 'input') presetInlineInput.value = defaultValue || '';
+  }
+  presetInlineConfirm.textContent = confirmLabel || 'OK';
+  presetInlineConfirm.classList.toggle('danger', danger);
+  presetInlineConfirm.classList.toggle('primary', !danger);
+  if (mode === 'input' && presetInlineInput) {
+    if (typeof presetInlineInput.focus === 'function') presetInlineInput.focus({ preventScroll: true });
+    if (typeof presetInlineInput.select === 'function') presetInlineInput.select();
+  } else if (typeof presetInlineConfirm.focus === 'function') {
+    presetInlineConfirm.focus({ preventScroll: true });
+  }
+}
+
+if (presetInlineConfirm) {
+  presetInlineConfirm.onclick = () => {
+    const fn = inlineBarAction;
+    if (!fn) { closePresetInlineBar(); return; }
+    const keepOpen = fn(presetInlineInput ? presetInlineInput.value : '');
+    if (keepOpen !== true) closePresetInlineBar({ restoreFocus: false });
+  };
+}
+if (presetInlineCancel) {
+  presetInlineCancel.onclick = () => closePresetInlineBar({ restoreFocus: true });
+}
+if (presetInlineInput) {
+  presetInlineInput.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (presetInlineConfirm) presetInlineConfirm.onclick();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closePresetInlineBar({ restoreFocus: true });
+    }
+  };
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (minibarScrim && !minibarScrim.hidden) {
+    e.preventDefault();
+    hideMinibarScrim();
+    return;
+  }
+  if (presetInlineBar && !presetInlineBar.hidden) {
+    e.preventDefault();
+    closePresetInlineBar({ restoreFocus: true });
+    return;
+  }
+  if (hintEl && !hintEl.hidden && hintEl.classList.contains('error')) {
+    e.preventDefault();
+    hintEl.hidden = true;
+    hintEl.classList.remove('error');
+  }
+});
+
+if (btnResetModes) {
+  btnResetModes.onclick = () => {
+    if (btnResetModes.disabled || !hasNonDefaultModes()) return;
+    closePresetInlineBar({ restoreFocus: false });
+    runPresetOperation({ type: 'RESET_MODES' });
+  };
+}
+
 btnSavePreset.onclick = () => {
   if (btnSavePreset.disabled || !canSavePreset()) return;
   const defaultName = factoryPresetNames.includes(currentPresetName)
     ? `${currentPresetName} (Custom)`
     : `${currentPresetName} (New)`;
-  const name = prompt('Save current settings as new preset name:', defaultName);
-  if (!name || !name.trim()) return;
-  const trimmed = name.trim();
-  if (isFactoryPresetNameUi(trimmed)) { showHint(FACTORY_NAME_HINT); return; }
-  const p = getParamsFromUI();
-  const dyn = normaliseDyn(dynamics);
-  runPresetOperation({ type: 'SAVE_PRESET', name: trimmed, params: p, dynamics: dyn }, undefined, false);
+  openPresetInlineBar({
+    mode: 'input',
+    defaultValue: defaultName,
+    confirmLabel: 'Save',
+    trigger: btnSavePreset,
+    onConfirm: (rawName) => {
+      const trimmed = String(rawName || '').trim();
+      if (!trimmed) {
+        showHint('Enter a preset name first.');
+        if (presetInlineInput && typeof presetInlineInput.focus === 'function') presetInlineInput.focus({ preventScroll: true });
+        return true;
+      }
+      if (isFactoryPresetNameUi(trimmed)) {
+        showHint(FACTORY_NAME_HINT);
+        if (presetInlineInput && typeof presetInlineInput.focus === 'function') presetInlineInput.focus({ preventScroll: true });
+        return true;
+      }
+      const p = getParamsFromUI();
+      const dyn = normaliseDyn(dynamics);
+      runPresetOperation({ type: 'SAVE_PRESET', name: trimmed, params: p, dynamics: dyn }, undefined, false);
+      return false;
+    }
+  });
 };
 
 btnUpdatePreset.onclick = () => {
   if (btnUpdatePreset.disabled || !canSavePreset()) return;
   if (!currentPresetName || isFactoryPresetNameUi(currentPresetName)) return;
+  closePresetInlineBar({ restoreFocus: false });
   const p = getParamsFromUI();
   const dyn = normaliseDyn(dynamics);
   runPresetOperation({ type: 'UPDATE_PRESET', name: currentPresetName, params: p, dynamics: dyn }, () => {
@@ -1639,18 +1959,34 @@ btnUpdatePreset.onclick = () => {
 btnDeletePreset.onclick = () => {
   if (btnDeletePreset.disabled) return;
   if (!currentPresetName || factoryPresetNames.includes(currentPresetName)) return;
-  if (!confirm(`Delete preset "${currentPresetName}"?`)) return;
-  runPresetOperation({ type: 'DELETE_PRESET', name: currentPresetName });
+  const target = currentPresetName;
+  openPresetInlineBar({
+    mode: 'confirm',
+    promptText: `Delete "${target}"?`,
+    confirmLabel: 'Delete',
+    danger: true,
+    trigger: btnDeletePreset,
+    onConfirm: () => {
+      runPresetOperation({ type: 'DELETE_PRESET', name: target });
+      return false;
+    }
+  });
 };
 
 btnResetDefaults.onclick = () => {
   if (btnResetDefaults.disabled) return;
-  const isFactory = factoryPresetNames.includes(currentPresetName);
-  const question = isFactory
-    ? `Restore default factory settings for "${currentPresetName}"?`
-    : `Discard unsaved changes and go back to the saved values of "${currentPresetName}"?\n\n(Your custom presets are kept.)`;
-  if (!confirm(question)) return;
-  runPresetOperation({ type: 'RESET_DEFAULT_PRESETS', currentPreset: currentPresetName });
+  const target = currentPresetName;
+  const isFactory = factoryPresetNames.includes(target);
+  openPresetInlineBar({
+    mode: 'confirm',
+    promptText: isFactory ? `Restore factory "${target}"?` : `Reset "${target}" to saved?`,
+    confirmLabel: 'Reset',
+    trigger: btnResetDefaults,
+    onConfirm: () => {
+      runPresetOperation({ type: 'RESET_DEFAULT_PRESETS', currentPreset: target });
+      return false;
+    }
+  });
 };
 
 // ---------- Values, band switches and the audio engine ----------
@@ -1689,6 +2025,8 @@ function renderBandTags() {
       : `${names[band]} is on. Click to switch it off without losing the value.`;
   });
   syncMoviePresentation();
+  syncMeterBypassLabels();
+  updateLocalSignalCard();
 }
 
 function applyParamsToUI(p) {

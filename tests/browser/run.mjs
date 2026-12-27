@@ -425,24 +425,45 @@ try {
     await popup.click('.dot[data-theme="theme-cyan"]');
   }
 
-  // ---- W-PRESET-RESET-SAFE: "Reset" on a custom preset must not delete custom presets ----
+  const saveInline = async (pg, name = 'Harness Preset') => {
+    await pg.click('#btn-save-preset');
+    await pg.waitForSelector('#preset-inline-input:not([hidden])');
+    await pg.fill('#preset-inline-input', name);
+    await pg.click('#preset-inline-confirm');
+  };
+  const resetInline = async (pg) => {
+    await pg.click('#btn-reset-defaults');
+    await pg.waitForSelector('#preset-inline-confirm');
+    await pg.click('#preset-inline-confirm');
+  };
+
+  // ---- W-PRESET-RESET-SAFE: "Reset" on a custom preset must not delete custom presets; inline bars keep height < 600 px ----
   if (want('W-PRESET-RESET-SAFE')) {
     dialogs.length = 0;
-    await popup.click('#btn-save-preset'); // prompt auto-answered "Harness Preset"
+    const hBefore = await popup.evaluate(() => +document.documentElement.getBoundingClientRect().height.toFixed(1));
+    await popup.click('#btn-save-preset');
+    await popup.waitForSelector('#preset-inline-input:not([hidden])');
+    const hSaveOpen = await popup.evaluate(() => +document.documentElement.getBoundingClientRect().height.toFixed(1));
+    await popup.fill('#preset-inline-input', 'Harness Preset');
+    await popup.click('#preset-inline-confirm');
     await sleep(500);
     const savedNames = await popup.evaluate(() => Object.keys(presets));
     await popup.selectOption('#preset-select', 'Harness Preset');
     await popup.click('.eq-nudge-btn[data-target="slider-bass"][data-action="up"]');
     await sleep(200);
     await popup.click('#btn-reset-defaults');
+    await popup.waitForSelector('#preset-inline-bar:not([hidden])');
+    const hResetOpen = await popup.evaluate(() => +document.documentElement.getBoundingClientRect().height.toFixed(1));
+    await popup.click('#preset-inline-confirm');
     await sleep(600);
     const storedAfterReset = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('presets', (d) => r(Object.keys(d.presets || {})))));
-    record('W-PRESET-RESET-SAFE', 'Reset while a custom preset is selected keeps all custom presets',
-      savedNames.includes('Harness Preset') && storedAfterReset.includes('Harness Preset') ? 'PASS' : 'FAIL',
-      { savedNames, storedAfterReset, dialogs: [...dialogs] });
+    record('W-PRESET-RESET-SAFE', 'Inline Save/Reset bars keep custom presets safe, fire zero native dialogs, and keep popup height < 600 px',
+      savedNames.includes('Harness Preset') && storedAfterReset.includes('Harness Preset') && dialogs.length === 0
+        && hSaveOpen === hBefore && hResetOpen === hBefore && hBefore < 600 ? 'PASS' : 'FAIL',
+      { savedNames, storedAfterReset, dialogs: [...dialogs], hBefore, hSaveOpen, hResetOpen });
   } else if (want('W-NO-LAYOUT-SHIFT', 'W-EQ-RANGE-UI', 'W-KEYBOARD', 'W-BAND-SWITCH-SYNC')) {
     dialogs.length = 0;
-    await popup.click('#btn-save-preset');
+    await saveInline(popup, 'Harness Preset');
     await sleep(500);
   }
 
@@ -1011,13 +1032,14 @@ try {
       await setParams({ ...hotP, autoBalance: true });
       await sleep(1200);
       const metersUi = await popup.evaluate(() => {
-        const read = (k) => { const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`); return { text: val.textContent, idle: val.classList.contains('idle'), now: +bar.getAttribute('aria-valuenow'), width: bar.firstElementChild.getBoundingClientRect().width, cls: bar.className }; };
+        const read = (k) => { const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`); return { text: val.textContent, idle: val.classList.contains('idle'), now: +bar.getAttribute('aria-valuenow'), min: +bar.getAttribute('aria-valuemin'), max: +bar.getAttribute('aria-valuemax'), width: bar.firstElementChild.getBoundingClientRect().width, cls: bar.className }; };
         return { comp: read('comp'), match: read('match'), limiter: read('limiter'), ceiling: read('ceiling') };
       });
       await showSurface(popup); // the harness's direct writes came from another screen
       await popup.selectOption('#mode-leveler', 'bass');
       await popup.click('.band-tag[data-band="match"]');
       await sleep(500);
+      const matchOnText = await popup.evaluate(() => document.getElementById('val-match').textContent);
       const storedDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
       const engineDyn = await dynState();
       const popupD = adopt(await openPopup());
@@ -1028,11 +1050,12 @@ try {
       await sleep(400);
       const restoredDyn = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics || null))));
       const dbOf = (t) => parseFloat(String(t).replace('−', '-'));
-      record('W-DYN-METERS-UI', 'Meters on the screen: with AUTO on at the worst case the leveler, limiter and ceiling bars and figures show work and the match reads 0.0 dB while off; the Leveler menu and the MATCH tag persist to storage, reach the engine and show again on reopening; defaults restored',
+      record('W-DYN-METERS-UI', 'Meters on the screen: with AUTO on at the worst case the leveler, limiter and ceiling bars and figures show work, MATCH reads "off" while bypassed with -14..+6 ARIA range and signed dB when on; the Leveler menu and MATCH tag persist to storage, reach the engine and show again on reopening; defaults restored',
         metersUi.comp.now >= 0.5 && dbOf(metersUi.comp.text) <= -0.5 && metersUi.comp.width > 0 && metersUi.limiter.now >= 0.5 && metersUi.ceiling.now >= 0.1 && !metersUi.comp.idle
-          && metersUi.match.text === '0.0 dB' && storedDyn?.leveler === 'bass' && storedDyn.match === true && engineDyn?.eff?.leveler === 'bass' && engineDyn.eff.match === true
+          && metersUi.match.text === 'off' && metersUi.match.min === -14 && metersUi.match.max === 6 && /dB$/.test(matchOnText)
+          && storedDyn?.leveler === 'bass' && storedDyn.match === true && engineDyn?.eff?.leveler === 'bass' && engineDyn.eff.match === true
           && reopenedDyn.leveler === 'bass' && reopenedDyn.matchPressed === 'true' && !reopenedDyn.rowOff && restoredDyn?.leveler === 'full' && restoredDyn.match === false ? 'PASS' : 'FAIL',
-        { metersUi, storedDyn, engineEff: engineDyn?.eff, reopenedDyn, restoredDyn }, 'installed-browser');
+        { metersUi, matchOnText, storedDyn, engineEff: engineDyn?.eff, reopenedDyn, restoredDyn }, 'installed-browser');
       await shot(popup, 'popup-meters.png');
       await setDyn(DEFAULT_DYN);
     }
@@ -1088,7 +1111,7 @@ try {
     try {
       await showSurface(popup);
       await setModes(popup, WANTED);
-      await popup.click('#btn-save-preset');
+      await saveInline(popup, 'Harness Preset');
       await sleep(400);
       const savedPreset = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('presets', (d) => r(d.presets?.['Harness Preset'] || null))));
       const savedJson = JSON.stringify(savedPreset);
@@ -1106,14 +1129,13 @@ try {
       const curve = await popup.evaluate(() => {
         const readout = document.getElementById('physics-readout').textContent || '';
         const bass = parseFloat(document.getElementById('slider-bass').value);
-        const match = /Low (off|[+-]?\d+(?:\.\d+)?)/.exec(readout);
-        const shown = match && match[1] !== 'off' ? parseFloat(match[1]) : null;
-        return { readout, bass, shown };
+        const shown = typeof physics !== 'undefined' && physics.params ? Number(physics.params.bass) : null;
+        return { readout, bass, shown, hasDelay: /\bms\b/i.test(readout) };
       });
       const storedBack = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get('dynamics', (d) => r(d.dynamics))));
       const engineBack = await dynState();
       await setModes(popup, OTHER);
-      await popup.click('#btn-reset-defaults');
+      await resetInline(popup);
       await sleep(400);
       const afterReset = await readModes(popup);
       const storedReset = await popup.evaluate(() => new Promise((r) => chrome.storage.local.get(['dynamics', 'presets'], (d) => r({ dynamics: d.dynamics, preset: d.presets?.['Harness Preset'] || null }))));
@@ -1159,7 +1181,7 @@ try {
         && agreePanel.labelTitle === back.labelTitle && agreeWin.labelTitle === back.labelTitle
         && sameDyn(agreePanel, WANTED) && sameDyn(agreeWin, WANTED);
       const curveMatches = curve.shown != null && Math.abs(curve.shown - curve.bass) < 0.05
-        && savedPreset && Math.abs(curve.bass - savedPreset.bass) < 0.05;
+        && !curve.hasDelay && savedPreset && Math.abs(curve.bass - savedPreset.bass) < 0.05;
       // Two screens stay open. The panel does not follow live: it refreshes when it is focused.
       // An Update from the panel after the popup has moved on is refused, writes nothing, and refreshes.
       const followPanel = adopt(await openPopup('popup.html?panel=1'));
@@ -1276,6 +1298,7 @@ try {
           for (const [operation, button] of [['reset', btnResetDefaults], ['delete', btnDeletePreset]]) {
             const before = view();
             button.click();
+            if (!presetInlineBar.hidden) presetInlineConfirm.click();
             await waitFor(() => held.length === 1);
             rounds.push({ operation, locked: locked(), before, stillConfirmed: JSON.stringify(view()) === JSON.stringify(before) });
             held.shift()();
@@ -1913,16 +1936,43 @@ try {
   const w400 = await layoutAt(400);
   const w440 = await layoutAt(440);
   const w480 = await layoutAt(480);
+  // 3A-local: verify Local Signal card + sticky footer at tall 1250 px AND short 650 px (never obscuring controls).
+  await panelPage.setViewportSize({ width: 360, height: 1250 });
+  await sleep(250);
+  const sigTall = await panelPage.evaluate(() => {
+    const card = document.getElementById('local-signal-card');
+    const foot = document.querySelector('.foot');
+    const cr = card.getBoundingClientRect();
+    const fr = foot.getBoundingClientRect();
+    return {
+      visible: getComputedStyle(card).display !== 'none' && cr.height > 80,
+      hasDelay: /\bms\b/i.test(card.textContent || ''),
+      footAtBottom: Math.abs(fr.bottom - window.innerHeight) <= 2,
+      noOverlap: cr.bottom <= fr.top + 1
+    };
+  });
+  await panelPage.setViewportSize({ width: 360, height: 650 });
+  await sleep(250);
+  const sigShort = await panelPage.evaluate(() => {
+    document.body.scrollTop = document.body.scrollHeight;
+    document.documentElement.scrollTop = document.documentElement.scrollHeight;
+    const card = document.getElementById('local-signal-card');
+    const foot = document.querySelector('.foot');
+    const cr = card.getBoundingClientRect();
+    const fr = foot.getBoundingClientRect();
+    return { clearedAboveFooter: cr.bottom <= fr.top + 2 };
+  });
   await panelPage.close();
   const movieRowOk = (m) => movieMatrixOk(m.movieRows, { page: true });
   const fits = (m) => m.panelClass && m.scrollW <= m.clientW && !m.stripShown && m.coverShown && m.coverRightOfTitle && m.coverEdgeGap <= 1 && m.meterW >= 100 && m.menuFits && movieRowOk(m);
   const stackedOk = (m, minSlider) => fits(m) && m.stacked && m.coverW === 56 && m.titleWraps && m.transportW >= m.npInner - 2 && m.sliderW >= minSlider;
   const normalOk = (m, minSlider) => fits(m) && !m.stacked && m.coverW === 76 && !m.titleWraps && m.sliderW >= minSlider;
-  record('W-PANEL-LAYOUT', 'Side panel adapts live: stacked player at 300 and 360 px (no art slice, 56 px cover top right, full-width transport, title may wrap), normal layout at 400, 440 and 480 px; all four Movie labels stay on one line at each width with a long badge title; no horizontal overflow; sliders usable; band tags are the popup\'s words, fit, and toggle with a strike-through; no errors',
+  record('W-PANEL-LAYOUT', 'Side panel adapts live: stacked player at 300 and 360 px (no art slice, 56 px cover top right, full-width transport, title may wrap), normal layout at 400, 440 and 480 px; all four Movie labels stay on one line at each width with a long badge title; no horizontal overflow; sliders usable; band tags are the popup\'s words, fit, and toggle with a strike-through; 3A-local signal card and sticky footer stay clean at 1250 px and 650 px; no errors',
     stackedOk(w300, 130) && stackedOk(w360, 150) && normalOk(w400, 150) && normalOk(w440, 200) && normalOk(w480, 250) && panelErrors.length === 0
       && bandBtn.text === 'MID' && !bandBtn.hasIcon && bandBtn.size === 40 && bandBtn.allFit && bandBtn.words.join(' ') === 'PITCH HPF LOW MID HI AUTO MATCH VOL LIM CEIL'
-      && bandOff.off && bandOff.struck && bandOff.rowDim ? 'PASS' : 'FAIL',
-    { w300, w360, w400, w440, w480, bandBtn, bandOff, panelErrors, screenshots: [300, 360, 400, 440, 480].map((w) => join(outDir, `panel-${w}.png`)) });
+      && bandOff.off && bandOff.struck && bandOff.rowDim
+      && sigTall.visible && !sigTall.hasDelay && sigTall.footAtBottom && sigTall.noOverlap && sigShort.clearedAboveFooter ? 'PASS' : 'FAIL',
+    { w300, w360, w400, w440, w480, bandBtn, bandOff, sigTall, sigShort, panelErrors, screenshots: [300, 360, 400, 440, 480].map((w) => join(outDir, `panel-${w}.png`)) });
   }
 
   // ---- W-MOVIE-CONTRAST: the Movie badge text stays at least 4.5:1 on every theme, in every state ----
@@ -1984,6 +2034,68 @@ try {
         rows.push({ theme, target: 'val-pitch-locked', cls: 'movie-locked', ratio: +ratio(vfg, rowBg).toFixed(2) });
         pitchRow.classList.remove('is-off', 'movie-locked');
       }
+      // 1A full 5-theme WCAG >= 4.5:1 audit across all rendered text, tags, badges, meters and bypassed states.
+      const effBg = (el) => {
+        const stack = [];
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const bg = parse(getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0) stack.push(bg);
+          cur = cur.parentElement;
+        }
+        let col = pageBg;
+        for (let i = stack.length - 1; i >= 0; i--) col = over(stack[i], col);
+        return col;
+      };
+      const effFg = (el, bg) => {
+        let op = 1, cur = el;
+        while (cur && cur.nodeType === 1) {
+          op *= parseFloat(getComputedStyle(cur).opacity || '1');
+          cur = cur.parentElement;
+        }
+        const raw = parse(getComputedStyle(el).color);
+        return over({ ...raw, a: (raw.a ?? 1) * op }, bg);
+      };
+      const auditSel = (name, sel) => {
+        const el = document.querySelector(sel);
+        if (!el) return;
+        const bg = effBg(el);
+        const fg = effFg(el, bg);
+        rows.push({ theme, target: name, cls: theme, ratio: +ratio(fg, bg).toFixed(2) });
+      };
+      const pBadge = document.getElementById('eq-power-status-badge');
+      const prevBadgeCls = pBadge.className;
+      pBadge.className = 'power-badge on'; auditSel('power-badge-on', '#eq-power-status-badge');
+      pBadge.className = 'power-badge off'; auditSel('power-badge-off', '#eq-power-status-badge');
+      pBadge.className = prevBadgeCls;
+      const pStatus = document.getElementById('preset-status-badge');
+      const prevStatCls = pStatus.className;
+      pStatus.className = 'preset-badge-modified'; auditSel('preset-modified', '#preset-status-badge');
+      pStatus.className = prevStatCls;
+      const btnRm = document.getElementById('btn-reset-modes');
+      const prevRmHid = btnRm.hidden;
+      btnRm.hidden = false; auditSel('btn-reset-modes', '#btn-reset-modes');
+      btnRm.hidden = prevRmHid;
+      const btnDel = document.getElementById('btn-delete-preset');
+      const prevDelDisp = btnDel.style.display;
+      btnDel.style.display = 'inline-block'; auditSel('btn-danger', '#btn-delete-preset');
+      btnDel.style.display = prevDelDisp;
+      auditSel('preset-switch-label', '#preset-switch-label');
+      auditSel('btn-save', '#btn-save-preset');
+      auditSel('band-tag-on', '.band-tag[data-band="bass"]');
+      auditSel('band-tag-static', '.band-tag.static');
+      auditSel('eq-val', '#val-bass');
+      auditSel('eq-label-small', '.eq-row[data-band="mid"] .eq-label small');
+      auditSel('mode-select', '#mode-leveler');
+      auditSel('dyn-val-idle', '#val-match');
+      auditSel('footer-link', '#btn-minibar');
+      const bassRow = document.querySelector('.eq-row[data-band="bass"]');
+      const bassTag = bassRow.querySelector('.band-tag');
+      bassRow.classList.add('is-off'); bassTag.classList.add('off');
+      auditSel('band-tag-off', '.eq-row[data-band="bass"] .band-tag');
+      auditSel('bypass-label', '.eq-row[data-band="bass"] #mode-bass');
+      auditSel('bypass-val', '#val-bass');
+      bassRow.classList.remove('is-off'); bassTag.classList.remove('off');
     }
     document.body.className = document.body.className.replace(/theme-\S+/g, '').trim();
     document.body.classList.add('theme-cyan');
@@ -1992,7 +2104,7 @@ try {
     if (line) line.className = 'movie-status-line off';
     return rows;
   });
-  record('W-MOVIE-CONTRAST', 'Movie badge, #movie-status-line (off, on, manual-off, alert), and locked Pitch labels stay at least 4.5:1 on all five themes',
+  record('W-MOVIE-CONTRAST', 'All rendered text across Movie badge, status line, locked Pitch, badges, tags, meters, buttons and bypassed states stays >= 4.5:1 on all five themes',
     contrast.every((r) => r.ratio >= 4.5) ? 'PASS' : 'FAIL', contrast);
   }
 

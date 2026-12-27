@@ -62,21 +62,28 @@
         <div class="preset-section">
           <div class="section-title-row">
             <div class="section-title-group">
-              <label for="preset-select" class="section-title">PRESETS</label>
+              <label for="preset-select" class="section-title sr-only">Presets</label>
               <span id="preset-status-badge" class="preset-badge-saved">● Saved</span>
               <span id="preset-switch-label" class="preset-switch-label" title="Default presets set the EQ only. Save a copy to keep switches with it.">EQ only</span>
             </div>
             <div class="preset-actions">
-              <button id="btn-update-preset" class="btn-text" title="Save the current EQ and switches into this preset" style="display:none;">Update</button>
-              <button id="btn-save-preset" class="btn-text" title="Save the current EQ and switches as a new preset">+ Save</button>
-              <button id="btn-delete-preset" class="btn-text btn-danger" title="Delete this custom preset" style="display:none;">✕</button>
-              <button id="btn-reset-defaults" class="btn-text" title="Restore this preset's saved values (factory values for a default preset)">↺ Reset</button>
+              <button type="button" id="btn-reset-modes" class="btn-text btn-reset-modes" aria-label="Reset modes to 1.4.0 defaults" title="Reset HPF slope, Bass shape, Leveler, MATCH, Limiter and Ceiling to original 1.4.0 defaults (leaves EQ sliders and saved presets untouched)" hidden>Modes ↺</button>
+              <button type="button" id="btn-update-preset" class="btn-text" title="Save the current EQ and switches into this preset" style="display:none;">Update</button>
+              <button type="button" id="btn-save-preset" class="btn-text" title="Save the current EQ and switches as a new preset">+ Save</button>
+              <button type="button" id="btn-delete-preset" class="btn-text btn-danger" aria-label="Delete custom preset" title="Delete this custom preset" style="display:none;">✕</button>
+              <button type="button" id="btn-reset-defaults" class="btn-text" title="Restore this preset's saved values (factory values for a default preset)">↺ Reset</button>
             </div>
           </div>
-          <div class="preset-picker">
+          <div class="preset-picker" id="preset-picker">
             <button type="button" id="btn-prev-preset" class="preset-step" aria-label="Previous preset" title="Previous preset"><svg aria-hidden="true"><use href="#s-chevron-left"/></svg></button>
             <select id="preset-select" class="preset-dropdown"></select>
             <button type="button" id="btn-next-preset" class="preset-step" aria-label="Next preset" title="Next preset"><svg aria-hidden="true"><use href="#s-chevron-right"/></svg></button>
+          </div>
+          <div class="preset-inline-bar" id="preset-inline-bar" role="region" aria-label="Preset action" hidden>
+            <span id="preset-inline-prompt" class="preset-inline-prompt" hidden></span>
+            <input type="text" id="preset-inline-input" class="preset-inline-input" autocomplete="off" spellcheck="false" aria-label="Preset name" hidden>
+            <button type="button" id="preset-inline-confirm" class="preset-inline-btn primary" title="Confirm preset action">Save</button>
+            <button type="button" id="preset-inline-cancel" class="preset-inline-btn" title="Cancel preset action">Cancel</button>
           </div>
         </div>
 
@@ -149,9 +156,9 @@
 
           <div class="eq-row dyn-row" data-band="match">
             <button class="band-tag" aria-pressed="false" data-band="match" title="Loudness match is off (more bass means more loudness). Click to switch it on.">MATCH</button>
-            <div class="eq-label dyn-label" title="Loudness match. Off: more bass means more loudness, until you turn Master down by hand. On: the volume is trimmed automatically so the music stays as loud as the untouched tab (measured the way streaming services measure loudness, over a few seconds), so you hear tone, not loudness; Master Volume still adds on top. The bar shows the trim."><span>Loudness match</span><small>auto gain</small></div>
-            <div class="gr-meter" id="meter-match" role="meter" aria-label="Loudness match, trim applied" aria-valuemin="0" aria-valuemax="12" aria-valuenow="0"><i></i></div>
-            <span class="eq-val dyn-val idle" id="val-match" title="The trim the loudness match is applying right now. The bar is full at 12 dB; the figure keeps counting above that.">idle</span>
+            <div class="eq-label dyn-label" title="Loudness match. Off: more bass means more loudness, until you turn Master down by hand. On: the volume is trimmed automatically so the music stays as loud as the untouched tab (measured the way streaming services measure loudness, over a few seconds), so you hear tone, not loudness; Master Volume still adds on top. The bar shows the signed trim (−14 to +6 dB, unity mark at 0 dB)."><span>Loudness match</span><small>auto gain</small></div>
+            <div class="gr-meter bipolar-match" id="meter-match" role="meter" aria-label="Loudness match, signed trim in dB" aria-valuemin="-14" aria-valuemax="6" aria-valuenow="0"><i></i></div>
+            <span class="eq-val dyn-val idle" id="val-match" title="Signed trim loudness match is applying right now (−14 to +6 dB, unity tick at 0 dB).">off</span>
           </div>
 
           <div class="eq-row" data-band="gain">
@@ -177,6 +184,22 @@
             <span class="eq-val dyn-val idle" id="val-ceiling" title="How far the ceiling is bending the loudest peaks right now. The bar is full at 12 dB; the figure keeps counting above that.">idle</span>
           </div>
         </main>
+
+        <!-- Side panel local signal card (3A-local: zero network, shown only in docked side panel) -->
+        <section class="local-signal-card" id="local-signal-card" aria-label="Local signal facts">
+          <div class="lsc-hd">
+            <span class="lsc-title">LOCAL SIGNAL</span>
+            <span class="lsc-src" id="sig-status-pill">Zero network · Standby</span>
+          </div>
+          <dl class="lsc-dl">
+            <dt>Audio engine</dt><dd id="sig-engine">Standby (EQ off)</dd>
+            <dt>Buffer mode</dt><dd id="sig-buffer">Music (playback)</dd>
+            <dt>Spectrum level</dt><dd id="sig-spectrum">idle</dd>
+            <dt>Active modes</dt><dd id="sig-modes">1.4.0 defaults</dd>
+            <dt>Preset scope</dt><dd id="sig-preset">EQ only</dd>
+            <dt>Movie Sound</dt><dd id="sig-moviesound">Link ready (127.0.0.1:8791)</dd>
+          </dl>
+        </section>
       </section>
 
       <!-- Footer: the only controls that are not EQ -->
@@ -188,13 +211,22 @@
         <div class="dots" id="theme-dots" title="Theme">
           <button class="dot" aria-pressed="false" aria-label="Cyan theme" data-theme="theme-cyan" style="background:#00e5ff" title="Cyan"></button>
           <button class="dot" aria-pressed="false" aria-label="Amber theme" data-theme="theme-amber" style="background:#ff9d00" title="Amber"></button>
-          <button class="dot" aria-pressed="false" aria-label="Synthwave theme" data-theme="theme-synthwave" style="background:#ff007f" title="Synthwave"></button>
+          <button class="dot" aria-pressed="false" aria-label="Synthwave theme" data-theme="theme-synthwave" style="background:#ff5ca8" title="Synthwave"></button>
           <button class="dot" aria-pressed="false" aria-label="Matrix theme" data-theme="theme-matrix" style="background:#00ff66" title="Matrix"></button>
           <button class="dot" aria-pressed="false" aria-label="OLED theme" data-theme="theme-oled" style="background:#b388ff" title="OLED"></button>
         </div>
         <button id="btn-minibar" class="link" title="Float a small always-on-top bar over every app (opens from the side panel or the window)">Mini bar <span aria-hidden="true">▣</span></button>
       </footer>
       <div class="hint" id="hint" role="status" aria-live="polite" hidden></div>
+    </div>
+  </div>
+
+  <!-- M-01: 8-second click-anywhere overlay when handed over from toolbar popup to float Mini bar -->
+  <div class="minibar-scrim" id="minibar-scrim" role="dialog" aria-modal="true" aria-label="Open Mini bar" hidden>
+    <div class="minibar-scrim-card">
+      <div class="minibar-scrim-title">Click anywhere to float Mini bar</div>
+      <div class="minibar-scrim-sub">Chrome requires one click inside this panel to open a floating window.</div>
+      <button type="button" id="btn-minibar-scrim-cancel" class="preset-inline-btn" title="Dismiss Mini bar prompt">Cancel</button>
     </div>
   </div>
 

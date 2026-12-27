@@ -828,3 +828,62 @@ test('two consecutive failed GET_AUDIO_FRAME reads trigger reconcileAudioState s
   assert.equal(reconciled, 1, 'two consecutive misses trigger reconcileAudioState');
   assert.equal(clearedFrames, 2);
 });
+
+test('2B meters: MATCH uses asymmetric -14..+6 dB bipolar geometry and bypassed AUTO/MATCH show explicit "off"', () => {
+  const el = () => {
+    const classes = new Set();
+    return {
+      attrs: {}, textContent: '', classes,
+      classList: {
+        add(...cs) { cs.forEach((c) => classes.add(c)); },
+        remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+        toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      },
+      firstElementChild: { style: {} },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; }
+    };
+  };
+  const meters = {
+    comp: { bar: el(), val: el(), shown: 0 },
+    match: { bar: el(), val: el(), shown: 0, shownSigned: 0 },
+    limiter: { bar: el(), val: el(), shown: 0 },
+    ceiling: { bar: el(), val: el(), shown: 0 }
+  };
+  const ctx = vm.createContext({
+    meters, showHint() {}, dynUnavailableTold: false,
+    bandOff: { comp: true },
+    dynamics: { match: false }
+  });
+  vm.runInContext(between(popup, 'const METER_MAX_DB', 'function normaliseDyn('), ctx);
+  const frame = (d) => vm.runInContext(`updateMeters(${JSON.stringify(d)})`, ctx);
+
+  // Bypassed AUTO & MATCH must read "off" even while active frames arrive.
+  frame({ leveler: 4, match: -5, limiter: 2, ceiling: 0.5, available: true });
+  assert.equal(meters.comp.val.textContent, 'off');
+  assert.equal(meters.comp.bar.attrs['aria-valuetext'], 'off');
+  assert.equal(meters.match.val.textContent, 'off');
+  assert.equal(meters.match.bar.attrs['aria-valuetext'], 'off');
+
+  // Enable MATCH: attenuation fills left from 70% tick; boost fills right from 70% tick with .boost class.
+  ctx.bandOff.comp = false;
+  ctx.dynamics.match = true;
+  frame({ leveler: 4, match: -7, limiter: 1, ceiling: 0, available: true });
+  assert.equal(meters.match.val.textContent, '−7.0 dB');
+  assert.equal(meters.match.bar.attrs['aria-valuenow'], '-7.0');
+  assert.equal(meters.match.bar.firstElementChild.style.transform, 'translateX(35.00%) scaleX(0.350)');
+  assert.equal(meters.match.bar.classes.has('warn'), true);
+  assert.equal(meters.match.bar.classes.has('boost'), false);
+
+  frame({ leveler: 0, match: 3, limiter: 0, ceiling: 0, available: true });
+  assert.equal(meters.match.val.textContent, '+3.0 dB');
+  assert.equal(meters.match.bar.attrs['aria-valuenow'], '3.0');
+  assert.equal(meters.match.bar.firstElementChild.style.transform, 'translateX(70%) scaleX(0.150)');
+  assert.equal(meters.match.bar.classes.has('boost'), true);
+
+  // Clamp aria-valuenow inside [-14, 6].
+  frame({ leveler: 0, match: -18, limiter: 0, ceiling: 0, available: true });
+  assert.equal(meters.match.bar.attrs['aria-valuenow'], '-14.0');
+  assert.equal(meters.match.bar.classes.has('heavy'), true);
+});

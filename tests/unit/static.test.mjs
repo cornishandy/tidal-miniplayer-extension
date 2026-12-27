@@ -247,3 +247,10 @@ test('silence proof (1.5.14): only a browser that really carries --disable-audio
   assert.match(problem(main('--disable-audio-output'), audio('--mute-audio')), /missing/, 'the audio process counts too');
   assert.match(problem('  9 /x/Google Chrome --user-data-dir=/tmp/other-profile --disable-audio-output'), /not found/, 'another browser proves nothing');
 });
+
+test('1A: popup.js uses zero native blocking alert/prompt/confirm dialogs and no F-09 delay readout', () => {
+  const popupJs = readFileSync(join(root, 'popup.js'), 'utf8');
+  const physicsJs = readFileSync(join(root, 'physics-view.js'), 'utf8');
+  assert.doesNotMatch(popupJs, /\b(?:window\.)?(?:alert|prompt|confirm)\s*\(/, 'popup.js must use inline zero-shift bars, never native dialogs');
+  assert.doesNotMatch(physicsJs, /\b\d+\s*ms\b|baseLatency/, 'physics-view.js must not display an estimated delay readout (F-09)');
+});
