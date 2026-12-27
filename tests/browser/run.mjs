@@ -637,7 +637,7 @@ try {
     'W-CAPTURE-START', 'W-CLICK-PATH', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-LIVE-SPECTRUM',
     'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER',
     'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH',
-    'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-AUDIO-EXTREME', 'W-DYN-METERS-UI',
+    'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-AUDIO-EXTREME', 'W-DYN-METERS-UI', 'W-B1-ENGINE',
     'W-PRESET-SWITCHES', 'W-PRESET-STEP', 'W-EQ-CUT', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART',
     'W-EQ-AFTER-ICON', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART'
   ];
@@ -1015,14 +1015,14 @@ try {
       await sleep(1400);
       const extremeMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => {
         const bar = document.getElementById(`meter-${k}`), val = document.getElementById(`val-${k}`);
-        return { k, now: +bar.getAttribute('aria-valuenow'), max: +bar.getAttribute('aria-valuemax'), text: bar.getAttribute('aria-valuetext'), shown: val.textContent };
+        return { k, min: +bar.getAttribute('aria-valuemin'), now: +bar.getAttribute('aria-valuenow'), max: +bar.getAttribute('aria-valuemax'), text: bar.getAttribute('aria-valuetext'), shown: val.textContent };
       }));
       const lift = b28 && b56 ? +(b56.hz60 - b28.hz60).toFixed(1) : null;
-      record('W-AUDIO-EXTREME', 'Doubled-again ranges (1.5.9): bass +56 lifts 60 Hz beyond +28; mid and high +24 lift 1 kHz and 8 kHz by 18 dB or more and −24 cuts them by 18 dB or more; at bass +56, mid/high +24, 250 % all 17 switch combinations stay finite and at or under 0.967; meter aria-valuenow stays within 0..12 and the screen-reader text matches the figure',
+      record('W-AUDIO-EXTREME', 'Doubled-again ranges (1.5.9): bass +56 lifts 60 Hz beyond +28; mid and high +24 lift 1 kHz and 8 kHz by 18 dB or more and −24 cuts them by 18 dB or more; at bass +56, mid/high +24, 250 % all 17 switch combinations stay finite and at or under 0.967; meter aria-valuenow stays within its declared range (0..12 or −14..+6 for MATCH) and the screen-reader text matches the figure',
         lift !== null && lift > 0 && ends && cuts && flatQ
           && ends.hz1k - flatQ.hz1k >= 18 && ends.hz8k - flatQ.hz8k >= 18 && flatQ.hz1k - cuts.hz1k >= 18 && flatQ.hz8k - cuts.hz8k >= 18
           && extreme.length === 17 && extreme.every((e) => e.ok)
-          && extremeMeters.every((m) => m.now >= 0 && m.now <= m.max && m.max === 12 && m.text === m.shown) ? 'PASS' : 'FAIL',
+          && extremeMeters.every((m) => m.now >= m.min && m.now <= m.max && (m.k === 'match' ? (m.min === -14 && m.max === 6) : (m.min === 0 && m.max === 12)) && m.text === m.shown) ? 'PASS' : 'FAIL',
         { b28, b56, liftBeyond28: lift, flatQ, ends, cuts, extreme, extremeMeters }, 'objective-audio');
     }
 
@@ -1058,6 +1058,53 @@ try {
         { metersUi, matchOnText, storedDyn, engineEff: engineDyn?.eff, reopenedDyn, restoredDyn }, 'installed-browser');
       await shot(popup, 'popup-meters.png');
       await setDyn(DEFAULT_DYN);
+    }
+
+    // ---- W-B1-ENGINE: idle worklets park, warmShaper disconnects in Clean, 96 kHz uses 16384 FFT, meters pause when hidden ----
+    if (want('W-B1-ENGINE')) {
+      await setDyn(DEFAULT_DYN);
+      await setParams({ ...hotP, autoBalance: true });
+      await sleep(450);
+      const getStatus = () => evalOffscreen(`({ rate: audioCtx && audioCtx.sampleRate, b1: { bandActive: !!(bandLevelerNode && bandLevelerNode.parameters.get('active')?.value > 1e-5), lookaheadActive: !!(lookaheadNode && lookaheadNode.parameters.get('active')?.value > 1e-5), warmConnected, metersActive, analyserFft: inputAnalyser ? inputAnalyser.fftSize : null } })`);
+      const stDefault = (await getStatus()).value;
+      const expectedFft = stDefault?.rate > 48000 ? 16384 : 8192;
+
+      // Wake all three B1-parked/lazy stages and confirm they engage cleanly with safe live output.
+      await setDyn({ leveler: 'bass', match: false, limiter: 'lookahead', ceiling: 'warm' });
+      await sleep(180);
+      const stActive = (await getStatus()).value;
+      const activePeak = (await evalOffscreen(`(() => { const b = new Float32Array(2048); outputAnalyser.getFloatTimeDomainData(b); let m = 0; for (let i = 0; i < b.length; i++) { const a = Math.abs(b[i]); if (a > m) m = a; } return Math.round(m * 1000) / 1000; })()`)).value;
+
+      // Return to defaults and confirm all three re-park / disconnect after the 250 ms fade tail.
+      await setDyn(DEFAULT_DYN);
+      await sleep(450);
+      const stReparked = (await getStatus()).value;
+
+      // Demand-gated worklet meters: active while popup polls, idle after popup unloads (pagehide) > 1.5 s, active again on reopen.
+      await sleep(250);
+      const metersOn = (await getStatus()).value?.b1?.metersActive;
+      await popup.goto('about:blank');
+      await sleep(1900);
+      const metersOff = (await getStatus()).value?.b1?.metersActive;
+      await popup.goto(`chrome-extension://${EXT_ID}/popup.html`);
+      await sleep(900);
+      const metersResumed = (await getStatus()).value?.b1?.metersActive;
+
+      const ok = stDefault?.b1?.bandActive === false
+        && stDefault?.b1?.lookaheadActive === false
+        && stDefault?.b1?.warmConnected === false
+        && stDefault?.b1?.analyserFft === expectedFft
+        && stActive?.b1?.bandActive === true
+        && stActive?.b1?.lookaheadActive === true
+        && stActive?.b1?.warmConnected === true
+        && activePeak > 0.01 && activePeak <= 0.975
+        && stReparked?.b1?.bandActive === false
+        && stReparked?.b1?.lookaheadActive === false
+        && stReparked?.b1?.warmConnected === false
+        && metersOn === true && metersOff === false && metersResumed === true;
+      record('W-B1-ENGINE', 'Engine B1: idle band-leveler/lookahead-limiter park and warmShaper disconnects in defaults, all wake cleanly with peak-safe audio and re-park after fade, FFT adapts to sample rate (16384 at >48 kHz), and worklet meters auto-pause when UI is hidden',
+        ok ? 'PASS' : 'FAIL',
+        { expectedFft, stDefault, stActive, activePeak, stReparked, metersOn, metersOff, metersResumed }, 'objective-audio');
     }
 
     // ---- W-PRESET-SWITCHES (1.5.8, R-28): a saved preset brings its switches back; a legacy one does not ----
@@ -1740,9 +1787,16 @@ try {
       const afterStop = await evalOffscreen(`({ isCapturing, ctx: audioCtx ? audioCtx.state : null, stream: !!currentStream })`);
       const state = await sendFrom(popup, { type: 'GET_STATE' });
       await sleep(1300); // the screen's 1 s poll notices the stop and idles its meters
-      const idleMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => document.getElementById(`val-${k}`).textContent));
-      record('W-CAPTURE-STOP', 'Stop releases stream + AudioContext; state reports OFF; the meters read idle',
-        stopRes?.success && afterStop.value?.isCapturing === false && !afterStop.value?.stream && state.isCapturing === false && idleMeters.every((t) => t === 'idle') ? 'PASS' : 'FAIL',
+      const idleMeters = await popup.evaluate(() => ['comp', 'match', 'limiter', 'ceiling'].map((k) => {
+        const val = document.getElementById(`val-${k}`);
+        const row = val.closest('.eq-row');
+        return { k, text: val.textContent, off: !!row?.classList.contains('is-off') };
+      }));
+      record('W-CAPTURE-STOP', 'Stop releases stream + AudioContext; state reports OFF; active meters read idle and bypassed stages read off',
+        stopRes?.success && afterStop.value?.isCapturing === false && !afterStop.value?.stream && state.isCapturing === false
+          && idleMeters.every((m) => m.text === (m.off ? 'off' : 'idle'))
+          && idleMeters.find((m) => m.k === 'limiter')?.text === 'idle'
+          && idleMeters.find((m) => m.k === 'ceiling')?.text === 'idle' ? 'PASS' : 'FAIL',
         { stopRes, afterStop, stateIsCapturing: state.isCapturing, idleMeters });
     }
 
@@ -1844,7 +1898,7 @@ try {
     }
   } else {
     if (want('W-PRESET-STEP')) record('W-PRESET-STEP', 'Preset stepping requires the synthetic capture engine', 'BLOCKED', startRes);
-    for (const id of ['W-EQ-CUT', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER', 'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH', 'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-DYN-METERS-UI', 'W-PRESET-SWITCHES', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART']) {
+    for (const id of ['W-EQ-CUT', 'W-AUDIO-TRANSPARENT', 'W-AUDIO-BASS', 'W-AUDIO-BAND-SWITCH', 'W-AUDIO-HPF', 'W-PITCH', 'W-PITCH-RECOVER', 'W-AUDIO-LIMITER', 'W-DYN-BASELINE', 'W-DYN-LEVELER-BASS', 'W-DYN-LEVELER-SLOW', 'W-DYN-MATCH', 'W-DYN-LIMITER-LOOKAHEAD', 'W-DYN-CEILING-WARM', 'W-DYN-METERS-UI', 'W-B1-ENGINE', 'W-PRESET-SWITCHES', 'W-CAPTURE-STOP', 'W-CAPTURE-RESTART', 'W-TAB-CLOSE-CLEANUP', 'W-TAB-CLOSE-AFTER-SW-RESTART']) {
       if (want(id)) record(id, 'depends on W-CAPTURE-START', 'BLOCKED', null);
     }
     if (!media.isClosed()) await media.close();

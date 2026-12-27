@@ -10,6 +10,17 @@
 
 const METER_BLOCKS = 16; // 16 x 128 frames = 43 ms at 48 kHz
 
+// B1: Demand-gated worklet meter posts. Defaults ON so standalone unit tests keep full meter output;
+// offscreen.js pauses posts while no popup or side panel is polling GET_AUDIO_FRAME.
+function bindMeterPort(proc) {
+  proc.meterOn = true;
+  if (proc.port) {
+    proc.port.onmessage = (e) => {
+      if (e && e.data && e.data.type === 'meters') proc.meterOn = !!e.data.on;
+    };
+  }
+}
+
 // ---- RBJ biquads (Direct Form I, one state per channel) ----
 function coefs(type, f0, Q, fs, gainDb = 0) {
   const w0 = 2 * Math.PI * f0 / fs;
@@ -52,21 +63,39 @@ const dbOf = (ms) => 10 * Math.log10(ms + 1e-20);
 // bass read up to 3 dB low. Bass that is the same on both sides (most of it) reads exactly as before.
 const XOVER_HZ = 150;
 class BandLeveler extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    // Default 1 keeps standalone unit tests bit-exact; offscreen.js parks idle stage via active=0.
+    return [{ name: 'active', defaultValue: 1, automationRate: 'k-rate' }];
+  }
   constructor() {
     super();
+    bindMeterPort(this);
     const lp = coefs('lowpass', XOVER_HZ, Math.SQRT1_2, sampleRate);
     const hp = coefs('highpass', XOVER_HZ, Math.SQRT1_2, sampleRate);
     this.lp = [[new Biquad(lp), new Biquad(lp)], [new Biquad(lp), new Biquad(lp)]];
     this.hp = [[new Biquad(hp), new Biquad(hp)], [new Biquad(hp), new Biquad(hp)]];
-    this.ms = 0;
     this.aDet = onePole(0.03);
     this.aAtt = onePole(0.01);
     this.aRel = onePole(0.2);
     this.T = -20; this.W = 20; this.R = 3.5;
+    this.running = true;
+    this.reset();
+  }
+  reset() {
+    for (const pair of [...this.lp, ...this.hp]) {
+      for (const f of pair) f.x1 = f.x2 = f.y1 = f.y2 = 0;
+    }
+    this.ms = 0;
     this.redDb = 0; // current reduction, <= 0
     this.meterMax = 0; this.blocks = 0;
   }
-  process(inputs, outputs) {
+  process(inputs, outputs, params) {
+    const isActive = !params || !params.active || params.active[0] > 1e-5;
+    if (!isActive) {
+      if (this.running) { this.reset(); this.running = false; }
+      return true;
+    }
+    this.running = true;
     const input = inputs[0], output = outputs[0];
     const oL = output[0], oR = output[1] || output[0];
     if (!input || input.length === 0) { oL.fill(0); if (oR !== oL) oR.fill(0); this.tick(0); return true; }
@@ -94,7 +123,10 @@ class BandLeveler extends AudioWorkletProcessor {
   }
   tick(red) {
     if (red > this.meterMax) this.meterMax = red;
-    if (++this.blocks >= METER_BLOCKS) { this.port.postMessage({ red: this.meterMax }); this.meterMax = 0; this.blocks = 0; }
+    if (++this.blocks >= METER_BLOCKS) {
+      if (this.meterOn) this.port.postMessage({ red: this.meterMax });
+      this.meterMax = 0; this.blocks = 0;
+    }
   }
 }
 
@@ -102,10 +134,11 @@ class BandLeveler extends AudioWorkletProcessor {
 // Input 0: the processed signal (after the leveler, before Master Volume). Input 1: the untouched signal (before the
 // HPF). Both are measured with the K-weighting of ITU-R BS.1770 (the measure streaming services use) over about 3 s,
 // and the output is input 0 scaled so the two loudnesses agree; the scale moves slowly (0.4 s) and stays within
-// -14 .. +6 dB. In silence the last value is held.
+// -14 .. +6 dB. In silence the last value is held. Never parked: needs ~3 s running history to settle.
 class LoudnessMatch extends AudioWorkletProcessor {
   constructor() {
     super();
+    bindMeterPort(this);
     const shelf = coefs('highshelf', 1681.974450955533, 0.7071752369554196, sampleRate, 3.999843853973347);
     const hpf = coefs('highpass', 38.13547087602444, 0.5003270373238773, sampleRate);
     const chain = () => [new Biquad(shelf), new Biquad(hpf)];
@@ -129,10 +162,11 @@ class LoudnessMatch extends AudioWorkletProcessor {
     const pL = proc[0], pR = proc[1] || proc[0];
     const hasRef = ref && ref.length > 0;
     const rL = hasRef ? ref[0] : null, rR = hasRef ? (ref[1] || ref[0]) : null;
+    // B1 exact hoist: targetDb updates only once per block below, so gT is invariant across all 128 samples.
+    const gT = Math.pow(10, this.targetDb / 20);
     for (let n = 0; n < pL.length; n++) {
       this.msProc += (this.weigh(this.kProc, pL, pR, n) - this.msProc) * this.aMs;
       if (hasRef) this.msRef += (this.weigh(this.kRef, rL, rR, n) - this.msRef) * this.aMs;
-      const gT = Math.pow(10, this.targetDb / 20);
       this.g += (gT - this.g) * this.aG;
       oL[n] = pL[n] * this.g;
       if (oR !== oL) oR[n] = pR[n] * this.g;
@@ -145,7 +179,10 @@ class LoudnessMatch extends AudioWorkletProcessor {
     return true;
   }
   tick() {
-    if (++this.blocks >= METER_BLOCKS) { this.port.postMessage({ trim: 20 * Math.log10(this.g) }); this.blocks = 0; }
+    if (++this.blocks >= METER_BLOCKS) {
+      if (this.meterOn) this.port.postMessage({ trim: 20 * Math.log10(this.g) });
+      this.blocks = 0;
+    }
   }
 }
 
@@ -181,6 +218,19 @@ const TP_KERNEL = (() => {
   }
   return out;
 })();
+// Exact L1 norm across the 3 true-peak phases (Hölder bound: |sum c_i x_i| <= TP_L1_MAX * max |x_i|).
+// When every sample in the 12-tap window is <= TP_SKIP_THRESH, interPeak is mathematically < LA_CEILING, so gT === 1.
+const TP_L1_MAX = (() => {
+  let best = 0;
+  for (let p = 0; p < 3 * TP_TAPS; p += TP_TAPS) {
+    let s = 0;
+    for (let i = 0; i < TP_TAPS; i++) s += Math.abs(TP_KERNEL[p + i]);
+    if (s > best) best = s;
+  }
+  return best;
+})();
+const TP_SKIP_THRESH = (LA_CEILING / TP_L1_MAX) * 0.999999;
+
 // The highest in-between point of one channel; h holds its last TP_TAPS samples twice over, from `at` oldest first.
 function interPeak(h, at) {
   let m = 0;
@@ -193,22 +243,42 @@ function interPeak(h, at) {
   return m;
 }
 class LookaheadLimiter extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    // Default 1 keeps standalone unit tests bit-exact; offscreen.js parks idle stage via active=0.
+    return [{ name: 'active', defaultValue: 1, automationRate: 'k-rate' }];
+  }
   constructor(options) {
     super();
+    bindMeterPort(this);
     this.truePeak = !!(options && options.processorOptions && options.processorOptions.truePeak);
-    this.hL = new Float64Array(2 * TP_TAPS); this.hR = new Float64Array(2 * TP_TAPS); this.hIdx = 0;
+    this.hL = new Float64Array(2 * TP_TAPS); this.hR = new Float64Array(2 * TP_TAPS);
     this.L = Math.round(0.005 * sampleRate);
     const N = this.N = this.L + 1;
-    this.dL = new Float32Array(N); this.dR = new Float32Array(N); this.dIdx = 0;
+    this.dL = new Float32Array(N); this.dR = new Float32Array(N);
     // deque (ring). Sample indices are kept as doubles: an Int32Array wrapped after 2^31 samples (6.2 hours at 96 kHz) and
     // the expiry loop below then never ended, which stalled the whole audio engine (fixed in 1.5.2).
-    this.qVal = new Float32Array(N + 1); this.qIdx = new Float64Array(N + 1); this.qHead = 0; this.qTail = 0;
-    this.box = new Float64Array(N).fill(1); this.boxIdx = 0; this.boxSum = N;
-    this.rel = 1; this.aRel = onePole(0.08);
+    this.qVal = new Float32Array(N + 1); this.qIdx = new Float64Array(N + 1);
+    this.box = new Float64Array(N);
+    this.aRel = onePole(0.08);
+    this.running = true;
+    this.reset();
+  }
+  reset() {
+    this.hL.fill(0); this.hR.fill(0); this.hIdx = 0; this.tpHot = 0;
+    this.dL.fill(0); this.dR.fill(0); this.dIdx = 0;
+    this.qHead = 0; this.qTail = 0;
+    this.box.fill(1); this.boxIdx = 0; this.boxSum = this.N;
+    this.rel = 1;
     this.n = 0; this.since = 0;
     this.meterMin = 1; this.blocks = 0;
   }
-  process(inputs, outputs) {
+  process(inputs, outputs, params) {
+    const isActive = !params || !params.active || params.active[0] > 1e-5;
+    if (!isActive) {
+      if (this.running) { this.reset(); this.running = false; }
+      return true;
+    }
+    this.running = true;
     const input = inputs[0], output = outputs[0];
     const oL = output[0], oR = output[1] || output[0];
     const silent = !input || input.length === 0;
@@ -222,17 +292,24 @@ class LookaheadLimiter extends AudioWorkletProcessor {
         const k = this.hIdx;
         this.hL[k] = this.hL[k + TP_TAPS] = xL; this.hR[k] = this.hR[k + TP_TAPS] = xR;
         this.hIdx = k + 1 === TP_TAPS ? 0 : k + 1;
-        const ip = Math.max(interPeak(this.hL, this.hIdx), interPeak(this.hR, this.hIdx));
-        if (ip > peak) peak = ip;
+        if (peak > TP_SKIP_THRESH) this.tpHot = TP_TAPS;
+        if (this.tpHot > 0) {
+          const ip = Math.max(interPeak(this.hL, this.hIdx), interPeak(this.hR, this.hIdx));
+          if (ip > peak) peak = ip;
+          this.tpHot--;
+        }
       }
       const gT = peak > LA_CEILING ? LA_CEILING / peak : 1;
       // sliding minimum over the last N targets (monotonic deque)
       while (this.qTail !== this.qHead) {
-        const back = (this.qTail - 1 + cap) % cap;
+        const back = this.qTail === 0 ? cap - 1 : this.qTail - 1;
         if (this.qVal[back] >= gT) this.qTail = back; else break;
       }
-      this.qVal[this.qTail] = gT; this.qIdx[this.qTail] = this.n; this.qTail = (this.qTail + 1) % cap;
-      while (this.qIdx[this.qHead] <= this.n - N) this.qHead = (this.qHead + 1) % cap;
+      this.qVal[this.qTail] = gT; this.qIdx[this.qTail] = this.n;
+      if (++this.qTail === cap) this.qTail = 0;
+      while (this.qIdx[this.qHead] <= this.n - N) {
+        if (++this.qHead === cap) this.qHead = 0;
+      }
       const m = this.qVal[this.qHead];
       // release: fall at once, rise slowly
       this.rel = m < this.rel ? m : this.rel + (m - this.rel) * this.aRel;
@@ -252,7 +329,10 @@ class LookaheadLimiter extends AudioWorkletProcessor {
     // re-sum the window now and then so rounding cannot drift the average
     if (++this.since >= 2048) { let s = 0; for (let k = 0; k < N; k++) s += this.box[k]; this.boxSum = s; this.since = 0; }
     if (minG < this.meterMin) this.meterMin = minG;
-    if (++this.blocks >= METER_BLOCKS) { this.port.postMessage({ red: -20 * Math.log10(this.meterMin) }); this.meterMin = 1; this.blocks = 0; }
+    if (++this.blocks >= METER_BLOCKS) {
+      if (this.meterOn) this.port.postMessage({ red: -20 * Math.log10(this.meterMin) });
+      this.meterMin = 1; this.blocks = 0;
+    }
     return true;
   }
 }
@@ -360,6 +440,7 @@ class VoiceLeveler extends GuardStage {
 class BassGuard extends GuardStage {
   constructor() {
     super();
+    bindMeterPort(this);
     const n = this.size = Math.round(0.002 * sampleRate) + 1;
     this.lowL = new Float32Array(n); this.lowR = new Float32Array(n);
     this.highL = new Float32Array(n); this.highR = new Float32Array(n);
@@ -388,14 +469,16 @@ class BassGuard extends GuardStage {
       const target = peak > room ? room / peak : 1;
 
       // Monotone deque, expiring before insertion so a full ring never looks empty.
-      if (this.head !== this.tail && this.indices[this.head] <= this.frame - n) this.head = (this.head + 1) % cap;
+      if (this.head !== this.tail && this.indices[this.head] <= this.frame - n) {
+        if (++this.head === cap) this.head = 0;
+      }
       while (this.tail !== this.head) {
-        const prev = (this.tail + cap - 1) % cap;
+        const prev = this.tail === 0 ? cap - 1 : this.tail - 1;
         if (this.minima[prev] < target) break;
         this.tail = prev;
       }
       this.minima[this.tail] = target; this.indices[this.tail] = this.frame;
-      this.tail = (this.tail + 1) % cap;
+      if (++this.tail === cap) this.tail = 0;
       const min = this.minima[this.head], pos = this.pos;
       this.gain = min < this.gain ? min : this.gain + (min - this.gain) * this.release;
       this.sum += this.gain - this.box[pos];
@@ -406,10 +489,10 @@ class BassGuard extends GuardStage {
       if (out[1]) out[1][i] = this.lowR[pos] * gain + this.highR[pos];
       this.lowL[pos] = a.lo; this.lowR[pos] = b.lo;
       this.highL[pos] = a.hi; this.highR[pos] = b.hi;
-      this.pos = (pos + 1) % n;
+      this.pos = pos + 1 === n ? 0 : pos + 1;
     }
     if (++this.blocks % METER_BLOCKS === 0) {
-      this.port.postMessage({ red: -20 * Math.log10(Math.max(1e-10, this.meter)) });
+      if (this.meterOn) this.port.postMessage({ red: -20 * Math.log10(Math.max(1e-10, this.meter)) });
       this.meter = 1;
       if (this.blocks >= 2048) {
         this.sum = this.blocks = 0;

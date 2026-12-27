@@ -121,11 +121,17 @@ const PROBE_READ = `(() => { const g = window.__gap; clearInterval(window.__gapT
 
 // Test-only changes to the running graph (nothing is changed in the extension's files).
 const CUT = {
-  pitch: `dspPathGain.disconnect(pitchNode); pitchNode.disconnect();`,
-  dynamics: `highNode.disconnect(bandLevelerNode); bandLevelerNode.disconnect();
-    levelerOut.disconnect(matchNode); pitchDryGain.disconnect(matchNode); pitchWetGain.disconnect(matchNode); matchNode.disconnect();
-    volumeGain.disconnect(lookaheadNode); lookaheadNode.disconnect();`,
-  warm: `limiterOut.disconnect(warmPreGain); warmPreGain.disconnect(); warmShaper.disconnect();`
+  pitch: `try { dspPathGain.disconnect(pitchNode); } catch (_) {} try { pitchNode.disconnect(); } catch (_) {}`,
+  dynamics: `for (const [src, dst] of [
+      [highNode, bandLevelerNode],
+      [levelerOut, matchNode], [pitchDryGain, matchNode], [pitchWetGain, matchNode],
+      [guard?.sum || volumeGain, lookaheadNode],
+      [highNode, guard?.voice], [volumeGain, guard?.bass]
+    ]) { if (src && dst) { try { src.disconnect(dst); } catch (_) {} } }
+    for (const n of [bandLevelerNode, matchNode, lookaheadNode, guard?.voice, guard?.bass]) {
+      if (n) { try { n.disconnect(); } catch (_) {} }
+    }`,
+  warm: `try { limiterOut.disconnect(warmPreGain); } catch (_) {} try { warmPreGain.disconnect(); } catch (_) {} try { warmShaper.disconnect(); } catch (_) {}`
 };
 
 const SCENARIOS = {

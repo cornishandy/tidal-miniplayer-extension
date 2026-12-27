@@ -61,10 +61,12 @@ for (const fs of rates) {
   const runs = [
     ['pitch-shifter (0 st)', bench(pitch['pitch-shifter'], fs, 1, { semitones: new Float32Array([0]) })],
     ['pitch-shifter (+2 st)', bench(pitch['pitch-shifter'], fs, 1, { semitones: new Float32Array([2]) })],
-    ['band-leveler', bench(dyn['band-leveler'], fs, 1, {})],
+    ['band-leveler (parked)', bench(dyn['band-leveler'], fs, 1, { active: new Float32Array([0]) })],
+    ['band-leveler (active)', bench(dyn['band-leveler'], fs, 1, { active: new Float32Array([1]) })],
     ['loudness-match', bench(dyn['loudness-match'], fs, 2, {})],
-    ['lookahead-limiter', bench(dyn['lookahead-limiter'], fs, 1, {})],
-    ['lookahead-limiter (true peak)', bench(dyn['lookahead-limiter'], fs, 1, {}, { processorOptions: { truePeak: true } })],
+    ['lookahead-limiter (parked)', bench(dyn['lookahead-limiter'], fs, 1, { active: new Float32Array([0]) })],
+    ['lookahead-limiter (active)', bench(dyn['lookahead-limiter'], fs, 1, { active: new Float32Array([1]) })],
+    ['lookahead-limiter (true peak)', bench(dyn['lookahead-limiter'], fs, 1, { active: new Float32Array([1]) }, { processorOptions: { truePeak: true } })],
     ['voice-leveler (parked)', bench(dyn['voice-leveler'], fs, 1, { active: new Float32Array([0]) })],
     ['voice-leveler (active)', bench(dyn['voice-leveler'], fs, 1, { active: new Float32Array([1]) })],
     ['bass-guard (parked)', bench(dyn['bass-guard'], fs, 1, { active: new Float32Array([0]) })],
@@ -75,8 +77,8 @@ for (const fs of rates) {
     for (const [name, t] of runs) if (names.includes(name)) for (let i = 0; i < sum.length; i++) sum[i] += t[i];
     return sum;
   };
-  const parkedSet = sumOf(['pitch-shifter (0 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter', 'voice-leveler (parked)', 'bass-guard (parked)']);
-  const activeSet = sumOf(['pitch-shifter (+2 st)', 'band-leveler', 'loudness-match', 'lookahead-limiter (true peak)', 'voice-leveler (active)', 'bass-guard (active)']);
+  const parkedSet = sumOf(['pitch-shifter (0 st)', 'band-leveler (parked)', 'loudness-match', 'lookahead-limiter (parked)', 'voice-leveler (parked)', 'bass-guard (parked)']);
+  const activeSet = sumOf(['pitch-shifter (+2 st)', 'band-leveler (active)', 'loudness-match', 'lookahead-limiter (true peak)', 'voice-leveler (active)', 'bass-guard (active)']);
   runs.push(['all six, default parked', parkedSet]);
   runs.push(['all six active (+2 st, true peak, guard)', activeSet]);
   for (const [name, t] of runs) {

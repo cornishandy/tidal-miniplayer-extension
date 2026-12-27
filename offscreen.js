@@ -129,8 +129,62 @@ let bandLevelerNode = null, bandLevelerGain = null;        // AUTO "Bass only"
 let matchNode = null, matchDryGain = null, matchWetGain = null; // MATCH (loudness match)
 let limiterFastGain = null, lookaheadNode = null, lookaheadGain = null, limiterOut = null; // LIM
 let warmPreGain = null, warmShaper = null, ceilingCleanGain = null, ceilingWarmGain = null, outputSum = null; // CEIL
+let warmConnected = false;                                 // B1: 4x warmShaper connected only while Warm ceiling active
+let warmDisconnectTimer = null;
+let lookaheadActive = false;                               // B1: track lookahead parking so switch-in pre-primes 6 ms
+let lookaheadReadyAt = 0;
+let metersActive = false;                                  // B1: demand-gated worklet meter posts
+let meterIdleTimer = null;
+const METER_IDLE_MS = 1500;
 let ceilingTap = null, ceilingBuf = null;                  // meter: what the ceiling is being asked to bend
 const dynMeters = { guard: 0, band: 0, trim: 0, lookahead: 0 };     // last figures posted by the worklets
+
+function postWorkletMeters(on, nodes = [bandLevelerNode, matchNode, lookaheadNode, guard?.bass]) {
+  for (const n of nodes) {
+    if (n && n.port && typeof n.port.postMessage === 'function') {
+      try { n.port.postMessage({ type: 'meters', on: !!on }); } catch (_) {}
+    }
+  }
+}
+
+function touchMeterDemand() {
+  if (!metersActive) {
+    metersActive = true;
+    postWorkletMeters(true);
+  }
+  clearTimeout(meterIdleTimer);
+  meterIdleTimer = setTimeout(() => {
+    meterIdleTimer = null;
+    metersActive = false;
+    postWorkletMeters(false);
+  }, METER_IDLE_MS);
+}
+
+// Schedule a worklet's k-rate `active` AudioParam: wake immediately, or park after the 20 ms parallel
+// crossfade decays below -90 dB (250 ms) so parking never truncates an active audio tail.
+// Idempotent when wantActive is unchanged so slider drags never postpone a pending park.
+function scheduleWorkletActive(node, wantActive, now, immediate) {
+  const param = node?.parameters?.get('active');
+  if (!param) return;
+  const want = !!wantActive;
+  if (immediate || typeof param.setValueAtTime !== 'function') {
+    if (typeof param.cancelScheduledValues === 'function') param.cancelScheduledValues(now);
+    param.value = want ? 1 : 0;
+    node.__b1Want = want;
+    return;
+  }
+  if (want) {
+    if (node.__b1Want === true && param.value > 0.5) return;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(1, now);
+    node.__b1Want = true;
+  } else {
+    if (node.__b1Want === false) return;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(0, now + 0.25);
+    node.__b1Want = false;
+  }
+}
 
 // Live display taps: what the tab sends (before the chain) and what you hear (after the ceiling).
 let inputAnalyser = null;
@@ -283,12 +337,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
 
     case 'GET_AUDIO_STATUS':
-      sendResponse(latencyFields({ isCapturing, sessionId: ownerSession, currentParams, pitchAvailable: !!pitchNode, pitchError, dynamics: currentDynamics, dynAvailable: !dynError, dynError }));
+      sendResponse(latencyFields({
+        isCapturing, sessionId: ownerSession, currentParams,
+        pitchAvailable: !!pitchNode, pitchError, dynamics: currentDynamics, dynAvailable: !dynError, dynError,
+        b1: {
+          bandActive: !!(bandLevelerNode && bandLevelerNode.parameters.get('active')?.value > 1e-5),
+          lookaheadActive: !!(lookaheadNode && lookaheadNode.parameters.get('active')?.value > 1e-5),
+          warmConnected,
+          metersActive,
+          analyserFft: inputAnalyser ? inputAnalyser.fftSize : null
+        }
+      }));
       return true;
 
     case 'GET_AUDIO_FRAME':
       // One snapshot of both spectra, in dB (0 = full-scale sine), for the popup's live display.
       if (isCapturing && inputAnalyser && outputAnalyser && audioCtx) {
+        touchMeterDemand();
         sendResponse({ isCapturing: true, sampleRate: audioCtx.sampleRate, input: spectrumPoints(inputAnalyser), output: spectrumPoints(outputAnalyser), dyn: dynamicsFrame() });
       } else {
         sendResponse({ isCapturing: false });
@@ -596,11 +661,14 @@ async function buildAudioGraph(stream, movieMode, gen) {
     ceilingTap.fftSize = 4096;
     ceilingTap.smoothingTimeConstant = 0;
 
+    // B1: match 48 kHz bin resolution (5.86 Hz/bin) at 96 kHz so low-frequency spectrum energy
+    // does not smear across wider bins and trigger phantom Bass cut badges.
+    const analyserFft = ctx.sampleRate > 48000 ? 16384 : 8192;
     const inputAnalyser = ctx.createAnalyser();
-    inputAnalyser.fftSize = 8192;
+    inputAnalyser.fftSize = analyserFft;
     inputAnalyser.smoothingTimeConstant = 0.75;
     const outputAnalyser = ctx.createAnalyser();
-    outputAnalyser.fftSize = 8192;
+    outputAnalyser.fftSize = analyserFft;
     outputAnalyser.smoothingTimeConstant = 0.75;
 
     const g = {
@@ -635,10 +703,13 @@ async function buildAudioGraph(stream, movieMode, gen) {
       lookaheadGain,
       limiterOut,
       lookaheadNode: builtLookahead,
+      lookaheadActive: false,
+      lookaheadReadyAt: 0,
       ceilingCleanGain,
       ceilingWarmGain,
       warmPreGain,
       warmShaper,
+      warmConnected: false,
       outputSum,
       ceilingTap,
       inputAnalyser,
@@ -649,6 +720,7 @@ async function buildAudioGraph(stream, movieMode, gen) {
 
     // Local routing only. The global applyRoutingState() runs after these nodes are installed.
     applyRoutingToGraph(g, { immediate: true });
+    postWorkletMeters(metersActive, [builtBand, builtMatch, builtLookahead, guard.bass]);
     if (stale()) { abortCtx(); return { stale: true }; }
 
     sourceNodeLocal.connect(directPassThroughGain);
@@ -719,7 +791,11 @@ async function buildAudioGraph(stream, movieMode, gen) {
     outputCeiling.connect(ceilingCleanGain);
     ceilingCleanGain.connect(outputSum);
     limiterOut.connect(warmPreGain);
-    warmPreGain.connect(warmShaper);
+    // B1: connect 4x oversampled warmShaper only while Warm ceiling is selected.
+    if (currentDynamics.ceiling === 'warm') {
+      warmPreGain.connect(warmShaper);
+      g.warmConnected = true;
+    }
     warmShaper.connect(ceilingWarmGain);
     ceilingWarmGain.connect(outputSum);
     limiterOut.connect(ceilingTap);
@@ -768,10 +844,13 @@ function installGraph(g) {
   lookaheadGain = g.lookaheadGain;
   limiterOut = g.limiterOut;
   lookaheadNode = g.lookaheadNode;
+  lookaheadActive = !!g.lookaheadActive;
+  lookaheadReadyAt = g.lookaheadReadyAt || 0;
   ceilingCleanGain = g.ceilingCleanGain;
   ceilingWarmGain = g.ceilingWarmGain;
   warmPreGain = g.warmPreGain;
   warmShaper = g.warmShaper;
+  warmConnected = !!g.warmConnected;
   outputSum = g.outputSum;
   ceilingTap = g.ceilingTap;
   inputAnalyser = g.inputAnalyser;
@@ -841,6 +920,8 @@ async function setMovieModeBody(requestedMode, myGen) {
   for (const n of [oldPitch, oldBand, oldMatch, oldLa, guard?.bass, guard?.voice]) if (n && n.port) n.port.onmessage = null;
   clearTimeout(pitchHoldTimer);
   pitchHoldTimer = null;
+  clearTimeout(warmDisconnectTimer);
+  warmDisconnectTimer = null;
   pitchPrimed = false;
   pitchHoldUntil = 0;
   dynMeters.guard = dynMeters.band = dynMeters.trim = dynMeters.lookahead = 0;
@@ -862,6 +943,14 @@ function cleanupCaptureState() {
   }
   clearTimeout(pitchHoldTimer);
   pitchHoldTimer = null;
+  clearTimeout(warmDisconnectTimer);
+  warmDisconnectTimer = null;
+  clearTimeout(meterIdleTimer);
+  meterIdleTimer = null;
+  metersActive = false;
+  warmConnected = false;
+  lookaheadActive = false;
+  lookaheadReadyAt = 0;
   clearTimeout(reviveTimer);
   reviveTimer = null;
   reviveTries = revivedAt = 0;
@@ -940,13 +1029,18 @@ function updateParams(newParams) {
 
 function applyRoutingState({ immediate = false } = {}) {
   if (!audioCtx || audioCtx.state === 'closed') return;
-  applyRoutingToGraph({
+  const bundle = {
     audioCtx, pitchNode, pitchPrimed, pitchHoldUntil,
     dspPathGain, directPassThroughGain, autoBalanceWetGain, autoBalanceBypassGain, bandLevelerGain, autoBalanceComp,
     matchWetGain, matchDryGain, lookaheadGain, limiterFastGain, ceilingWarmGain, ceilingCleanGain, pitchWetGain, pitchDryGain,
-    bandLevelerNode, matchNode, lookaheadNode, guard,
-    movieMode: currentMovieMode
-  }, { immediate });
+    bandLevelerNode, matchNode, lookaheadNode, lookaheadActive, lookaheadReadyAt, warmPreGain, warmShaper, warmConnected, guard,
+    movieMode: currentMovieMode,
+    isLive: true
+  };
+  applyRoutingToGraph(bundle, { immediate });
+  lookaheadActive = !!bundle.lookaheadActive;
+  lookaheadReadyAt = bundle.lookaheadReadyAt || 0;
+  warmConnected = !!bundle.warmConnected;
 }
 
 // Gain routing for one graph bundle. `g` carries its own nodes, its own primed flag and its own context, so a graph
@@ -1001,18 +1095,81 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
   set(g.autoBalanceWetGain, !isCompBypassed && !useBand && !useGuard ? 1.0 : 0.0);
   set(g.autoBalanceBypassGain, isCompBypassed ? 1.0 : 0.0);
   set(g.bandLevelerGain, useBand ? 1.0 : 0.0);
+  scheduleWorkletActive(g.bandLevelerNode, useBand, now, immediate);
+  if (g.isLive && !useBand) dynMeters.band = 0;
   if (g.autoBalanceComp) {
     const release = dyn.leveler === 'slow' ? 0.6 : 0.2;
     if (g.autoBalanceComp.release.value !== release) g.autoBalanceComp.release.value = release;
   }
 
   // MATCH, LIM, CEIL: each a pair of gains, the 1.4.0 stage open by default.
+  // MATCH is never parked because ITU-R BS.1770 loudness integration needs ~3 s running history.
   set(g.matchWetGain, dyn.match ? 1.0 : 0.0);
   set(g.matchDryGain, dyn.match ? 0.0 : 1.0);
-  set(g.lookaheadGain, dyn.limiter === 'lookahead' ? 1.0 : 0.0);
-  set(g.limiterFastGain, dyn.limiter === 'lookahead' ? 0.0 : 1.0);
-  set(g.ceilingWarmGain, dyn.ceiling === 'warm' ? 1.0 : 0.0);
-  set(g.ceilingCleanGain, dyn.ceiling === 'warm' ? 0.0 : 1.0);
+
+  // B1: park idle lookahead-limiter; on cold switch-in pre-prime its 5 ms delay buffer for 6 ms
+  // before opening lookaheadGain so there is zero silent dip or peak overshoot.
+  const useLookahead = dyn.limiter === 'lookahead';
+  const wasLookahead = !!g.lookaheadActive;
+  scheduleWorkletActive(g.lookaheadNode, useLookahead, now, immediate);
+  if (g.isLive && !useLookahead) dynMeters.lookahead = 0;
+  if (useLookahead && !wasLookahead && !immediate) {
+    const prePrimeAt = now + 0.006;
+    g.lookaheadReadyAt = prePrimeAt;
+  } else if (!useLookahead || immediate) {
+    g.lookaheadReadyAt = 0;
+  }
+  if (useLookahead && !immediate && g.lookaheadReadyAt > now && g.lookaheadGain && g.limiterFastGain && typeof g.lookaheadGain.gain.cancelScheduledValues === 'function') {
+    g.lookaheadGain.gain.cancelScheduledValues(now);
+    g.lookaheadGain.gain.setValueAtTime(g.lookaheadGain.gain.value, now);
+    g.lookaheadGain.gain.setTargetAtTime(1.0, g.lookaheadReadyAt, rampTime);
+    g.limiterFastGain.gain.cancelScheduledValues(now);
+    g.limiterFastGain.gain.setValueAtTime(g.limiterFastGain.gain.value, now);
+    g.limiterFastGain.gain.setTargetAtTime(0.0, g.lookaheadReadyAt, rampTime);
+  } else {
+    if (!immediate && g.lookaheadGain && typeof g.lookaheadGain.gain.cancelScheduledValues === 'function') {
+      g.lookaheadGain.gain.cancelScheduledValues(now);
+      g.lookaheadGain.gain.setValueAtTime(g.lookaheadGain.gain.value, now);
+    }
+    if (!immediate && g.limiterFastGain && typeof g.limiterFastGain.gain.cancelScheduledValues === 'function') {
+      g.limiterFastGain.gain.cancelScheduledValues(now);
+      g.limiterFastGain.gain.setValueAtTime(g.limiterFastGain.gain.value, now);
+    }
+    set(g.lookaheadGain, useLookahead ? 1.0 : 0.0);
+    set(g.limiterFastGain, useLookahead ? 0.0 : 1.0);
+  }
+  g.lookaheadActive = useLookahead;
+
+  // B1: connect 4x oversampled warmShaper only when Warm ceiling is active; disconnect after fade-out.
+  const useWarm = dyn.ceiling === 'warm';
+  if (g.isLive && g.warmPreGain && g.warmShaper) {
+    if (useWarm) {
+      clearTimeout(warmDisconnectTimer);
+      warmDisconnectTimer = null;
+      if (!g.warmConnected) {
+        try { g.warmPreGain.connect(g.warmShaper); } catch (_) {}
+        g.warmConnected = true;
+      }
+    } else if (g.warmConnected && immediate) {
+      clearTimeout(warmDisconnectTimer);
+      warmDisconnectTimer = null;
+      try { g.warmPreGain.disconnect(g.warmShaper); } catch (_) {}
+      g.warmConnected = false;
+    } else if (g.warmConnected && !immediate && !warmDisconnectTimer) {
+      const ctxRef = audioCtx;
+      const preRef = g.warmPreGain;
+      const shaperRef = g.warmShaper;
+      warmDisconnectTimer = setTimeout(() => {
+        warmDisconnectTimer = null;
+        if (audioCtx === ctxRef && currentDynamics.ceiling !== 'warm' && warmConnected) {
+          try { preRef.disconnect(shaperRef); } catch (_) {}
+          warmConnected = false;
+        }
+      }, 250);
+    }
+  }
+  set(g.ceilingWarmGain, useWarm ? 1.0 : 0.0);
+  set(g.ceilingCleanGain, useWarm ? 0.0 : 1.0);
 
   // The shifter is in the path only while a shift is set and it is producing audio (it adds about 0.14 s of delay);
   // 0 st is a true bypass, and the shifter is parked then. Movie mode (1.5.6, L-02) locks Pitch off for video sync.
