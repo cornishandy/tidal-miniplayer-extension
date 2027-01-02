@@ -60,18 +60,23 @@ function watchContext(ctx) {
 }
 
 function reviveLater() {
-  if (Date.now() - revivedAt > REVIVED_WELL_MS) reviveTries = 0;
+  if (revivedAt && Date.now() - revivedAt > REVIVED_WELL_MS) reviveTries = 0;
+  revivedAt = 0;
   if (++reviveTries > REVIVE_TRIES) {
     stopCapture();
     chrome.runtime.sendMessage({ type: 'CAPTURE_ENDED' }).catch(() => {});
     return;
   }
   const mine = reviveTimer = setTimeout(async () => {
-    if (engineStalled()) await setMovieMode(currentMovieMode).catch(() => {}); // the same mode again: a stalled graph is rebuilt
+    let ok = !engineStalled();
+    if (!ok) {
+      const res = await setMovieMode(currentMovieMode).catch(() => null); // the same mode again: a stalled graph is rebuilt
+      ok = !!(res && res.success);
+    }
     if (reviveTimer !== mine) return; // stopped or started anew meanwhile
-    revivedAt = Date.now();
     reviveTimer = null;
-    if (engineStalled()) reviveLater();
+    if (ok && !engineStalled()) revivedAt = Date.now();
+    else if (engineStalled()) reviveLater();
   }, REVIVE_WAIT_MS);
 }
 
@@ -132,6 +137,8 @@ let warmPreGain = null, warmShaper = null, ceilingCleanGain = null, ceilingWarmG
 let warmConnected = false;                                 // B1: 4x warmShaper connected only while Warm ceiling active
 let warmDisconnectTimer = null;
 let warmReadyAt = 0;                                       // B1: pre-prime 4x warmShaper 15 ms before opening ceilingWarmGain
+let guardActive = false;                                   // track BassGuard parking so cold switch-in pre-primes its 2 ms buffer
+let guardReadyAt = 0;
 let lookaheadActive = false;                               // B1: track lookahead parking so switch-in pre-primes 6 ms
 let lookaheadReadyAt = 0;
 let metersActive = false;                                  // B1: demand-gated worklet meter posts
@@ -343,6 +350,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         pitchAvailable: !!pitchNode, pitchError, dynamics: currentDynamics, dynAvailable: !dynError, dynError,
         b1: {
           bandActive: !!(bandLevelerNode && bandLevelerNode.parameters.get('active')?.value > 1e-5),
+          guardActive: !!(guard?.bass && guard.bass.parameters.get('active')?.value > 1e-5),
           lookaheadActive: !!(lookaheadNode && lookaheadNode.parameters.get('active')?.value > 1e-5),
           warmConnected,
           metersActive,
@@ -546,13 +554,14 @@ async function buildAudioGraph(stream, movieMode, gen) {
         const node = new AudioWorkletNode(ctx, name, { numberOfInputs, numberOfOutputs: 1, outputChannelCount: [2], channelCount: 2, channelCountMode: 'explicit', ...(processorOptions ? { processorOptions } : {}) });
         node.port.onmessage = (e) => {
           if (audioCtx !== ctx) return;
+          if (name === 'bass-guard' && guard?.bass !== node) return;
           if (name === 'band-leveler' && bandLevelerNode !== node) return;
           if (name === 'lookahead-limiter' && lookaheadNode !== node) return;
           if (name === 'loudness-match' && matchNode !== node) return;
           const d = e.data || {};
-          if (name === 'bass-guard' && typeof d.red === 'number') dynMeters.guard = d.red;
-          if (name === 'band-leveler' && typeof d.red === 'number') dynMeters.band = d.red;
-          if (name === 'lookahead-limiter' && typeof d.red === 'number') dynMeters.lookahead = d.red;
+          if (name === 'bass-guard' && typeof d.red === 'number') dynMeters.guard = guardActive ? d.red : 0;
+          if (name === 'band-leveler' && typeof d.red === 'number') dynMeters.band = bandLevelerNode?.__b1Want ? d.red : 0;
+          if (name === 'lookahead-limiter' && typeof d.red === 'number') dynMeters.lookahead = lookaheadActive ? d.red : 0;
           if (name === 'loudness-match' && typeof d.trim === 'number') dynMeters.trim = d.trim;
         };
         return node;
@@ -694,6 +703,8 @@ async function buildAudioGraph(stream, movieMode, gen) {
       directPassThroughGain,
       dspPathGain,
       hpfNode, filters, guard,
+      guardActive: false,
+      guardReadyAt: 0,
       bassNode,
       midNode,
       highNode,
@@ -836,6 +847,8 @@ function installGraph(g) {
   dspPathGain = g.dspPathGain;
   filters = g.filters;
   guard = g.guard;
+  guardActive = !!g.guardActive;
+  guardReadyAt = g.guardReadyAt || 0;
   hpfNode = g.hpfNode;
   bassNode = g.bassNode;
   midNode = g.midNode;
@@ -963,6 +976,8 @@ function cleanupCaptureState() {
   metersActive = false;
   warmConnected = false;
   warmReadyAt = 0;
+  guardActive = false;
+  guardReadyAt = 0;
   lookaheadActive = false;
   lookaheadReadyAt = 0;
   clearTimeout(reviveTimer);
@@ -1047,11 +1062,13 @@ function applyRoutingState({ immediate = false } = {}) {
     audioCtx, pitchNode, pitchPrimed, pitchHoldUntil,
     dspPathGain, directPassThroughGain, autoBalanceWetGain, autoBalanceBypassGain, bandLevelerGain, autoBalanceComp,
     matchWetGain, matchDryGain, lookaheadGain, limiterFastGain, ceilingWarmGain, ceilingCleanGain, pitchWetGain, pitchDryGain,
-    bandLevelerNode, matchNode, lookaheadNode, lookaheadActive, lookaheadReadyAt, warmPreGain, warmShaper, warmConnected, warmReadyAt, guard,
+    bandLevelerNode, matchNode, lookaheadNode, lookaheadActive, lookaheadReadyAt, warmPreGain, warmShaper, warmConnected, warmReadyAt, guard, guardActive, guardReadyAt,
     movieMode: currentMovieMode,
     isLive: true
   };
   applyRoutingToGraph(bundle, { immediate });
+  guardActive = !!bundle.guardActive;
+  guardReadyAt = bundle.guardReadyAt || 0;
   lookaheadActive = !!bundle.lookaheadActive;
   lookaheadReadyAt = bundle.lookaheadReadyAt || 0;
   warmConnected = !!bundle.warmConnected;
@@ -1097,16 +1114,43 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
 
   // AUTO: off = the dry path; on = the 1.4.0 compressor ("Full band", or "Slow release" = the same with a 0.6 s
   // release instead of 0.2 s) or the bass-only leveler.
-  const useGuard = !isCompBypassed && d.bassGuard && g.guard?.ready;
+  // Park idle worklets (Guard, Bass-only, Look-ahead) and disconnect 4x warmShaper during global Bypass;
+  // on un-bypass the always-live 1.4.0 stages carry the smooth fade-in while each cold stage pre-primes.
+  const useGuard = !isBypass && !isCompBypassed && d.bassGuard && g.guard?.ready;
+  const wasGuard = !!g.guardActive;
   if (g.guard) {
     set(g.guard.voiceGain, useGuard ? 1 : 0);
-    set(g.guard.wet, useGuard ? 1 : 0);
-    set(g.guard.dry, useGuard ? 0 : 1);
     for (const node of [g.guard.voice, g.guard.bass]) {
-      if (node) set(node.parameters.get('active'), useGuard ? 1 : 0);
+      scheduleWorkletActive(node, useGuard, now, immediate);
+    }
+    if (useGuard && !wasGuard && !immediate) {
+      g.guardReadyAt = now + 0.003; // pre-prime BassGuard's 2 ms delay buffer before crossfading wet in
+    } else if (!useGuard || immediate) {
+      g.guardReadyAt = 0;
+    }
+    if (useGuard && !immediate && g.guardReadyAt > now && g.guard.wet && g.guard.dry && typeof g.guard.wet.gain.cancelScheduledValues === 'function') {
+      g.guard.wet.gain.cancelScheduledValues(now);
+      g.guard.wet.gain.setValueAtTime(g.guard.wet.gain.value, now);
+      g.guard.wet.gain.setTargetAtTime(1.0, g.guardReadyAt, rampTime);
+      g.guard.dry.gain.cancelScheduledValues(now);
+      g.guard.dry.gain.setValueAtTime(g.guard.dry.gain.value, now);
+      g.guard.dry.gain.setTargetAtTime(0.0, g.guardReadyAt, rampTime);
+    } else {
+      if (!immediate && g.guard.wet && typeof g.guard.wet.gain.cancelScheduledValues === 'function') {
+        g.guard.wet.gain.cancelScheduledValues(now);
+        g.guard.wet.gain.setValueAtTime(g.guard.wet.gain.value, now);
+      }
+      if (!immediate && g.guard.dry && typeof g.guard.dry.gain.cancelScheduledValues === 'function') {
+        g.guard.dry.gain.cancelScheduledValues(now);
+        g.guard.dry.gain.setValueAtTime(g.guard.dry.gain.value, now);
+      }
+      set(g.guard.wet, useGuard ? 1 : 0);
+      set(g.guard.dry, useGuard ? 0 : 1);
     }
   }
-  const useBand = !isCompBypassed && !useGuard && dyn.leveler === 'bass';
+  g.guardActive = !!useGuard;
+  if (g.isLive && !useGuard) dynMeters.guard = 0;
+  const useBand = !isBypass && !isCompBypassed && !useGuard && dyn.leveler === 'bass';
   set(g.autoBalanceWetGain, !isCompBypassed && !useBand && !useGuard ? 1.0 : 0.0);
   set(g.autoBalanceBypassGain, isCompBypassed ? 1.0 : 0.0);
   set(g.bandLevelerGain, useBand ? 1.0 : 0.0);
@@ -1118,13 +1162,13 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
   }
 
   // MATCH, LIM, CEIL: each a pair of gains, the 1.4.0 stage open by default.
-  // MATCH is never parked because ITU-R BS.1770 loudness integration needs ~3 s running history.
+  // MATCH is never parked (even in Bypass) because ITU-R BS.1770 loudness integration needs ~3 s running history.
   set(g.matchWetGain, dyn.match ? 1.0 : 0.0);
   set(g.matchDryGain, dyn.match ? 0.0 : 1.0);
 
   // B1: park idle lookahead-limiter; on cold switch-in pre-prime its 5 ms delay buffer for 6 ms
   // before opening lookaheadGain so there is zero silent dip or peak overshoot.
-  const useLookahead = dyn.limiter === 'lookahead';
+  const useLookahead = !isBypass && dyn.limiter === 'lookahead';
   const wasLookahead = !!g.lookaheadActive;
   scheduleWorkletActive(g.lookaheadNode, useLookahead, now, immediate);
   if (g.isLive && !useLookahead) dynMeters.lookahead = 0;
@@ -1157,7 +1201,7 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
 
   // B1: connect 4x oversampled warmShaper only when Warm ceiling is active; on cold connect pre-prime
   // 15 ms before opening ceilingWarmGain so Blink's graph commit and 4x oversampler settle click-free.
-  const useWarm = dyn.ceiling === 'warm';
+  const useWarm = !isBypass && dyn.ceiling === 'warm';
   let warmJustConnected = false;
   if (g.isLive && g.warmPreGain && g.warmShaper) {
     if (useWarm) {
@@ -1179,7 +1223,7 @@ function applyRoutingToGraph(g, { immediate = false } = {}) {
       const shaperRef = g.warmShaper;
       warmDisconnectTimer = setTimeout(() => {
         warmDisconnectTimer = null;
-        if (audioCtx === ctxRef && currentDynamics.ceiling !== 'warm' && warmConnected) {
+        if (audioCtx === ctxRef && (currentParams.bypass === true || currentDynamics.ceiling !== 'warm') && warmConnected) {
           try { preRef.disconnect(shaperRef); } catch (_) {}
           warmConnected = false;
         }

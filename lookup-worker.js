@@ -11,7 +11,18 @@
   let generation = 0;
   const serializeWrite = fn => (writes = writes.catch(() => {}).then(fn));
   const enabled = async () => (await local.get(enabledKey))[enabledKey] === true;
-  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const onAbort = () => {
+      if (typeof clearTimeout === 'function') clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !changes[enabledKey] || changes[enabledKey].newValue === true) return;
@@ -25,7 +36,7 @@
       signal.throwIfAborted();
       const after = (await session.get('mbAfter')).mbAfter || 0;
       if (after - Date.now() > 1500) throw new Error('busy');
-      if (after > Date.now()) await wait(after - Date.now());
+      if (after > Date.now()) await wait(after - Date.now(), signal);
       if (!await enabled()) throw new Error('disabled');
       signal.throwIfAborted();
       if (!/^(recording|release-group|(?:release|artist)\/[a-f0-9-]{36})$/i.test(path)) throw new Error('path');
@@ -100,11 +111,13 @@
       try {
         result = await lookup(message, controller.signal, epoch);
       } catch (error) {
-        result = { status: error.message === 'busy' ? 'busy' : 'unavailable' };
+        result = { status: error?.message === 'busy' ? 'busy' : 'unavailable' };
       } finally {
         clients.delete(controller);
       }
-      if (!controller.signal.aborted && epoch === generation) port.postMessage(result);
+      if (!controller.signal.aborted && epoch === generation) {
+        try { port.postMessage(result); } catch (_) {}
+      }
     });
   });
 })();

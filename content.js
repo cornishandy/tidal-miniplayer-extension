@@ -520,8 +520,11 @@
   // (1.5.14). This script runs on every site, and it used to walk the whole document on every change of every one of them,
   // EQ on or off: about a fifth of a second of work per second on a page of 10,000 elements that keeps changing (measured).
   const WATCH_MS = 5000; // without a question for this long, the watch ends
+  const SHADOW_RESCAN_MS = 10000; // throttled fallback for late attachShadow() without DOM insertion
   let watchUntil = 0;
   let observedShadowRoots = new WeakSet();
+  let trackedShadowRoots = new Set();
+  let lastShadowScanAt = 0;
   let videoMutationObserver = null;
 
   function watchVideoRoot(root) {
@@ -537,9 +540,66 @@
   }
 
   function watchShadowRoot(root) {
-    if (!root || !videoMutationObserver || observedShadowRoots.has(root)) return;
-    observedShadowRoots.add(root);
-    watchVideoRoot(root);
+    if (!root) return false;
+    const isNew = !trackedShadowRoots.has(root);
+    if (isNew) trackedShadowRoots.add(root);
+    if (videoMutationObserver && !observedShadowRoots.has(root)) {
+      observedShadowRoots.add(root);
+      watchVideoRoot(root);
+    }
+    return isNew;
+  }
+
+  function scanShadowRoots(root, visited = new Set()) {
+    if (!root || visited.has(root)) return false;
+    visited.add(root);
+    let foundNew = false;
+    if (root.nodeType === 1 && root.shadowRoot) {
+      if (watchShadowRoot(root.shadowRoot)) foundNew = true;
+      if (scanShadowRoots(root.shadowRoot, visited)) foundNew = true;
+    }
+    const start = root === document ? document.documentElement : root;
+    if (!start) return foundNew;
+    if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+      try {
+        const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+        let el = walker.currentNode;
+        while (el) {
+          if (el.shadowRoot) {
+            if (watchShadowRoot(el.shadowRoot)) foundNew = true;
+            if (scanShadowRoots(el.shadowRoot, visited)) foundNew = true;
+          }
+          el = walker.nextNode();
+        }
+        return foundNew;
+      } catch (_) {}
+    }
+    if (root.querySelectorAll) {
+      root.querySelectorAll('*').forEach((el) => {
+        if (el.shadowRoot) {
+          if (watchShadowRoot(el.shadowRoot)) foundNew = true;
+          if (scanShadowRoots(el.shadowRoot, visited)) foundNew = true;
+        }
+      });
+    }
+    return foundNew;
+  }
+
+  function pruneShadowRoots() {
+    for (const sr of trackedShadowRoots) {
+      if (!sr || !sr.host || sr.host.isConnected === false) {
+        trackedShadowRoots.delete(sr);
+      } else {
+        watchShadowRoot(sr);
+      }
+    }
+  }
+
+  function shadowHasVideo() {
+    for (const sr of trackedShadowRoots) {
+      if (sr && sr.host && sr.host.isConnected !== false && sr.querySelector && sr.querySelector('video')) return true;
+    }
+    return false;
   }
 
   function watchPage() {
@@ -547,32 +607,82 @@
     if (videoMutationObserver || typeof MutationObserver !== 'function' || !document.documentElement) return;
     videoMutationObserver = new MutationObserver(onPageChange);
     watchVideoRoot(document.documentElement);
+    for (const sr of trackedShadowRoots) watchShadowRoot(sr);
   }
 
   function unwatchPage() {
     if (videoMutationObserver) videoMutationObserver.disconnect();
     videoMutationObserver = null;
     observedShadowRoots = new WeakSet();
+    trackedShadowRoots.clear();
+    lastShadowScanAt = 0;
   }
 
-  function onPageChange() {
+  function onPageChange(records) {
     if (Date.now() >= watchUntil) { unwatchPage(); return; }
+    if (records) {
+      for (const rec of records) {
+        if (rec.type === 'childList' && rec.addedNodes) {
+          for (const node of rec.addedNodes) {
+            if (node && node.nodeType === 1) scanShadowRoots(node);
+          }
+        }
+      }
+    }
     // The changed element need not be the <video> itself: hiding any ancestor hides the picture, and a shadow root is a
     // separate tree. So any change counts while the worker believes there is a picture, or while the page holds a <video>.
-    if (lastToldVideoState !== 'audio' || document.getElementsByTagName('video').length) scheduleVideoHintCheck();
+    if (lastToldVideoState !== 'audio' || document.getElementsByTagName('video').length || shadowHasVideo()) scheduleVideoHintCheck();
   }
 
-  // Every <video> of the page, open shadow roots included; `frames` also collects its <iframe>s.
-  function collectVideos(root = document, out = [], frames = null) {
+  function isInsideRoot(el, root) {
+    if (root === document) return true;
+    let cur = el;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
+    return false;
+  }
+
+  // Every <video> of the page, open shadow roots included, using cached shadow-root tracking
+  // instead of walking querySelectorAll('*') on every 250 ms mutation check or 1.5 s poll.
+  function collectVideos(root = document, out = [], frames = null, { scanShadows = false } = {}) {
     if (!root || !root.querySelectorAll) return out;
-    root.querySelectorAll('video').forEach((v) => out.push(v));
-    if (frames) root.querySelectorAll('iframe').forEach((f) => frames.push(f));
-    root.querySelectorAll('*').forEach((el) => {
-      if (el.shadowRoot) {
-        watchShadowRoot(el.shadowRoot);
-        collectVideos(el.shadowRoot, out, frames);
-      }
-    });
+    if (scanShadows) {
+      scanShadowRoots(root);
+      if (root === document) lastShadowScanAt = Date.now();
+    }
+    pruneShadowRoots();
+    const seenV = new Set(out);
+    const seenF = frames ? new Set(frames) : null;
+    const collectFrom = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      node.querySelectorAll('video').forEach((v) => { if (!seenV.has(v)) { seenV.add(v); out.push(v); } });
+      if (frames) node.querySelectorAll('iframe').forEach((f) => { if (!seenF.has(f)) { seenF.add(f); frames.push(f); } });
+    };
+    collectFrom(root);
+    if (root.nodeType === 1 && root.shadowRoot) {
+      watchShadowRoot(root.shadowRoot);
+      collectFrom(root.shadowRoot);
+    }
+    for (const sr of trackedShadowRoots) {
+      if (root === document || isInsideRoot(sr.host, root)) collectFrom(sr);
+    }
+    return out;
+  }
+
+  function collectFrames(root = document) {
+    const out = [];
+    if (!root || !root.querySelectorAll) return out;
+    const seen = new Set();
+    const addFrom = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      node.querySelectorAll('iframe').forEach((f) => { if (!seen.has(f)) { seen.add(f); out.push(f); } });
+    };
+    addFrom(root);
+    for (const sr of trackedShadowRoots) {
+      if (root === document || isInsideRoot(sr.host, root)) addFrom(sr);
+    }
     return out;
   }
 
@@ -619,11 +729,19 @@
 
     const fs = document.fullscreenElement;
     if (fs) {
-      const fsVideos = fs.tagName === 'VIDEO' ? [fs] : collectVideos(fs);
+      let fsVideos = fs.tagName === 'VIDEO' ? [fs] : collectVideos(fs);
       for (const v of fsVideos) {
         if (hiddenInside(v, fs)) continue;
         if (v.videoWidth > 0 && v.videoHeight > 0) return { state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight };
         noteLoading(v);
+      }
+      if (fs.tagName !== 'VIDEO' && Date.now() - lastShadowScanAt >= SHADOW_RESCAN_MS && scanShadowRoots(fs)) {
+        fsVideos = collectVideos(fs);
+        for (const v of fsVideos) {
+          if (hiddenInside(v, fs)) continue;
+          if (v.videoWidth > 0 && v.videoHeight > 0) return { state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+          noteLoading(v);
+        }
       }
     }
 
@@ -633,30 +751,44 @@
       return false;
     };
 
-    const frames = [];
-    const videos = collectVideos(document, [], frames);
     // A video nobody has started, or that has run out, is not the film while something else on the page is being heard
     // (1.5.14): music beside a loaded trailer stays on the music buffer. On its own a film waiting at 0:00 still counts, so
     // the switch happens before it starts.
-    const waiting = (v) => v.ended || (v.paused && !(v.currentTime > 0));
-    const heardElsewhere = (v) => [...(document.querySelectorAll ? document.querySelectorAll('audio') : []), ...videos]
-      .some((m) => m !== v && !m.paused && !m.ended && !m.muted && m.volume > 0);
-
-    for (const v of videos) {
-      if (!isElementVisiblyRendered(v)) continue;
-      if (v.videoWidth > 0 && v.videoHeight > 0) {
-        const r = v.getBoundingClientRect();
-        const decorative = v.muted && v.loop && !v.controls && v.duration > 0 && v.duration <= 20;
-        if (decorative && !(r.width >= 320 && r.height >= 180 && !audioPlaying())) continue;
-        if (waiting(v) && heardElsewhere(v)) continue;
-        return { state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+    const checkVideos = (videos) => {
+      const waiting = (v) => v.ended || (v.paused && !(v.currentTime > 0));
+      const heardElsewhere = (v) => [...(document.querySelectorAll ? document.querySelectorAll('audio') : []), ...videos]
+        .some((m) => m !== v && !m.paused && !m.ended && !m.muted && m.volume > 0);
+      for (const v of videos) {
+        if (!isElementVisiblyRendered(v)) continue;
+        if (v.videoWidth > 0 && v.videoHeight > 0) {
+          const r = v.getBoundingClientRect();
+          const decorative = v.muted && v.loop && !v.controls && v.duration > 0 && v.duration <= 20;
+          if (decorative && !(r.width >= 320 && r.height >= 180 && !audioPlaying())) continue;
+          if (waiting(v) && heardElsewhere(v)) continue;
+          return { state: 'video', videoWidth: v.videoWidth, videoHeight: v.videoHeight };
+        }
+        noteLoading(v);
       }
-      noteLoading(v);
+      return null;
+    };
+
+    const initialScan = lastShadowScanAt === 0;
+    const videos = collectVideos(document, [], null, { scanShadows: initialScan });
+    const hit = checkVideos(videos);
+    if (hit) return hit;
+
+    if (!initialScan && Date.now() - lastShadowScanAt >= SHADOW_RESCAN_MS) {
+      const foundNew = scanShadowRoots(document);
+      lastShadowScanAt = Date.now();
+      if (foundNew) {
+        const lateHit = checkVideos(collectVideos(document, []));
+        if (lateHit) return lateHit;
+      }
     }
 
     // No picture in the page itself. If it holds frames big enough for a player, the worker looks inside them (1.5.14).
     // Tidal has no such player, so its tab never pays for that.
-    const players = isTidal ? 0 : frames.filter((f) => {
+    const players = isTidal ? 0 : collectFrames(document).filter((f) => {
       const r = f.getBoundingClientRect();
       return r.width >= 320 && r.height >= 180 && isElementVisiblyRendered(f);
     }).length;

@@ -1293,8 +1293,15 @@ if (btnMovieMode) {
   btnMovieMode.onclick = (e) => {
     const msg = e.shiftKey ? { type: 'SET_MOVIE_MODE', resetAuto: true } : { type: 'SET_MOVIE_MODE', toggle: true };
     chrome.runtime.sendMessage(msg, (res) => {
-      if (chrome.runtime.lastError) return;
+      const err = chrome.runtime.lastError;
+      if (err) {
+        showHint('Could not reach the audio engine. Try again.');
+        return;
+      }
       if (res && 'movieMode' in res) updateMovieModeUI(res);
+      if (!res || res.success === false) {
+        showHint(res?.error || 'Could not switch Movie mode. Try again.');
+      }
     });
   };
 }

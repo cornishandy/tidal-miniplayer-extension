@@ -4,7 +4,7 @@
 // Usage: node tools/build.mjs [outDir]   (default: build/unpacked)
 import { createHash } from 'node:crypto';
 import { execSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,17 +113,65 @@ for (const htmlFile of ['popup.html', 'offscreen.html']) {
   }
 }
 
-// Keep the permanent unpacked directory (and its Chrome ID) stable across promotions.
-// iCloud may restore numbered copies: never load or fingerprint those as runtime files.
-const everyday = outReal === join(rootReal, 'build/review-unpacked');
-if (!everyday && existsSync(outDir)) rmSync(outDir, { recursive: true });
+// Keep target directories (and review-unpacked's Chrome extension ID inode) intact across builds.
+// Prune any stale files, stale dirs, or iCloud numbered copies inside outDir without removing outDir itself.
+const isNoise = (name) => name === '.DS_Store' || / \d+(?:\.[^.]+)?$/.test(name);
 mkdirSync(outDir, { recursive: true });
+
+const expectedFiles = new Set(['BUILD_INFO.json']);
+const expectedDirs = new Set();
+function addExpectedParents(rel) {
+  let parent = dirname(rel);
+  while (parent && parent !== '.' && !expectedDirs.has(parent)) {
+    expectedDirs.add(parent);
+    parent = dirname(parent);
+  }
+}
+function recordExpected(srcDir, relDir) {
+  expectedDirs.add(relDir);
+  addExpectedParents(relDir);
+  for (const name of readdirSync(srcDir)) {
+    if (isNoise(name)) continue;
+    const srcPath = join(srcDir, name);
+    const relPath = join(relDir, name);
+    if (statSync(srcPath).isDirectory()) recordExpected(srcPath, relPath);
+    else { expectedFiles.add(relPath); addExpectedParents(relPath); }
+  }
+}
+
 for (const entry of RUNTIME) {
-  cpSync(join(root, entry), join(outDir, entry), {
+  const src = join(root, entry);
+  const dest = join(outDir, entry);
+  const srcIsDir = statSync(src).isDirectory();
+  if (existsSync(dest)) {
+    const destStat = lstatSync(dest);
+    if (destStat.isSymbolicLink() || destStat.isDirectory() !== srcIsDir) {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  }
+  if (srcIsDir) recordExpected(src, entry);
+  else { expectedFiles.add(entry); addExpectedParents(entry); }
+  cpSync(src, dest, {
     recursive: true,
-    filter: (src) => basename(src) !== '.DS_Store' && !/ \d+\.[^.]+$/.test(basename(src))
+    force: true,
+    filter: (p) => p === src || !isNoise(basename(p))
   });
 }
+
+function pruneStale(dir) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    const rel = relative(outDir, p);
+    const st = lstatSync(p);
+    if (st.isDirectory()) {
+      if (!expectedDirs.has(rel)) rmSync(p, { recursive: true, force: true });
+      else pruneStale(p);
+    } else if (!expectedFiles.has(rel)) {
+      rmSync(p, { force: true });
+    }
+  }
+}
+pruneStale(outDir);
 
 const files = {};
 for (const f of listFiles(outDir).sort()) {
